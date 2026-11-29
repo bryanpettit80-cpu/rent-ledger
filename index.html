@@ -8,13 +8,33 @@
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
     <title>Rent Ledger</title>
-    <link rel="manifest" href="manifest.webmanifest?v=rent-ledger-v43" />
+    <link rel="manifest" href="manifest.webmanifest?v=rent-ledger-v44" />
     <link rel="icon" href="assets/rent-ledger-icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="assets/icon-192.png" />
-    <link rel="stylesheet" href="styles.css?v=rent-ledger-v43" />
+    <link rel="stylesheet" href="styles.css?v=rent-ledger-v44" />
   </head>
   <body>
-    <div id="app" class="app">
+    <main class="ledger-lock" id="ledgerLock" aria-labelledby="ledgerLockHeading">
+      <section class="panel ledger-lock-panel">
+        <form class="stack" id="ledgerUnlockForm" hidden>
+          <h1 id="ledgerLockHeading">Open Rent Ledger</h1>
+          <p id="ledgerLockHelp"></p>
+          <label>
+            Ledger passphrase
+            <input id="ledgerPassphrase" type="password" required autocomplete="current-password" />
+          </label>
+          <label id="ledgerConfirmField" hidden>
+            Confirm passphrase
+            <input id="ledgerConfirmPassphrase" type="password" autocomplete="new-password" />
+          </label>
+          <button class="primary-button" id="ledgerUnlock" type="submit">Unlock ledger</button>
+        </form>
+        <p class="ledger-lock-status" id="ledgerLockStatus" role="status" aria-live="polite">Opening browser storage…</p>
+        <button class="secondary-button ledger-legacy-export" id="ledgerLegacyExport" type="button" hidden>Export earlier ledger JSON</button>
+        <button class="secondary-button ledger-legacy-export" id="ledgerLegacyArchiveExport" type="button" hidden>Export earlier stored records</button>
+      </section>
+    </main>
+    <div id="app" class="app" hidden>
       <section class="splash-screen" id="splashScreen" aria-labelledby="splashTitle">
         <div class="splash-panel">
           <img src="assets/rent-ledger-icon.svg" alt="" class="splash-mark" />
@@ -23,7 +43,7 @@
           <div class="splash-meta" aria-label="Build details">
             <div>
               <span>Version</span>
-              <strong id="splashVersion">rent-ledger-v43</strong>
+              <strong id="splashVersion">rent-ledger-v44</strong>
             </div>
             <div>
               <span>Commit date</span>
@@ -604,6 +624,7 @@
                 </label>
                 <div class="button-row">
                   <button class="primary-button" type="submit">Save settings</button>
+                  <button class="secondary-button" type="button" id="lockLedger">Lock ledger</button>
                 </div>
               </form>
             </section>
@@ -658,6 +679,7 @@
                 <div class="button-row">
                   <button class="secondary-button" id="exportBackupSettings" type="button">Export JSON</button>
                   <button class="secondary-button" id="importBackupButton" type="button">Import JSON</button>
+                  <button class="secondary-button" id="exportEarlierRecords" type="button" hidden>Export earlier stored records</button>
                   <input id="importBackup" type="file" accept=".json,application/json" hidden />
                 </div>
                 <div class="stack">
@@ -878,6 +900,7 @@
       </div>
     </div>
 
-    <script src="app.js?v=rent-ledger-v43" defer></script>
+    <script src="ledger-storage.js?v=rent-ledger-v44" defer></script>
+    <script src="app.js?v=rent-ledger-v44" defer></script>
   </body>
 </html>

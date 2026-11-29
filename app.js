@@ -4,12 +4,16 @@
   const STATE_REPLACEMENT_KEY = "rent-ledger:state-replacement:v1";
   const BACKUP_KEY = "rent-ledger:backups:v1";
   const EMAIL_AUDIT_KEY = "rent-ledger:email-audit:v1";
+  const VAULT_NOTICE_KEY = "rent-ledger:encrypted-revision:v1";
+  const LEGACY_LEDGER_KEYS = [STORAGE_KEY, BACKUP_KEY, EMAIL_AUDIT_KEY, CLOSED_PERIODS_KEY, STATE_REPLACEMENT_KEY];
   const DEFAULT_PROPERTY = { id: "default", name: "Default property" };
   const UTILITY_INPUTS_PREFIX = "rent-ledger:utility-inputs:";
+  const UTILITY_DRAFTS_KEY = "utilityDrafts";
+  const EARLIER_RECORDS_KEY = "earlierBrowserRecords";
   const INVALID_BACKUP_MESSAGE = "Choose a complete Rent Ledger JSON backup. Your ledger was kept.";
   const MAX_LOCAL_BACKUPS = 25;
   const MAX_AUDIT_EVENTS = 250;
-  const APP_VERSION = "rent-ledger-v43";
+  const APP_VERSION = "rent-ledger-v44";
   const APP_COMMIT_DATE = "November 29, 2026";
   const APP_SETTINGS_KEY = "rent-ledger:settings:v1";
   const SPLASH_SEEN_KEY = `rent-ledger:splash-seen:${APP_VERSION}`;
@@ -65,6 +69,9 @@
   };
 
   let state;
+  let vault;
+  let vaultSnapshot = { revision: 0, values: {} };
+  let localWrite = Promise.resolve();
   let observedLedgerValue = null;
   let observedStateReplacementToken = "";
   let externalReplacementPending = false;
@@ -72,21 +79,19 @@
   let draftEditRevision = 0;
   let draftIsDirty = false;
   let activeViewName = "overview";
-  window.addEventListener("storage", handleStorageChange);
-  const initialStateSnapshot = readConsistentStateSnapshot();
-  state = initialStateSnapshot.state;
-  observedLedgerValue = initialStateSnapshot.value;
-  observedStateReplacementToken = initialStateSnapshot.token;
-  externalReplacementPending = !initialStateSnapshot.stable;
-  let appSettings = loadAppSettings();
-  let selectedTenantId = firstActiveTenantId() || state.tenants[0]?.id || "";
+  let appSettings;
+  let selectedTenantId;
   let selectedInvoiceId = "";
-  let tenantEditorId = selectedTenantId;
-  let draft = createBlankInvoice(selectedTenantId);
-  let utilityPropertyId = state.properties[0].id;
+  let tenantEditorId;
+  let draft;
+  let utilityPropertyId;
   let utilityInputKey = "";
-  let cycleUtilityCalculation = normalizeUtilityCalculation(draft.utilityCalculation);
-  let currentWorkflow = workflowFromInvoiceType(draft.invoiceType);
+  const utilityInputs = new Map();
+  const pendingUtilityInputs = new Map();
+  let utilitySaveTimer = 0;
+  let utilityWrite = Promise.resolve(true);
+  let cycleUtilityCalculation;
+  let currentWorkflow;
   let paymentDialogInvoiceId = "";
   let paymentDialogReturnFocus = null;
   let toastTimer = 0;
@@ -103,9 +108,191 @@
 
   const els = {};
 
-  document.addEventListener("DOMContentLoaded", init);
+  document.addEventListener("DOMContentLoaded", openLedgerScreen);
 
-  function init() {
+  function readLegacyLedger() {
+    return Object.fromEntries(LEGACY_LEDGER_KEYS.flatMap((key) => {
+      const value = localStorage.getItem(key);
+      return value === null ? [] : [[key, value]];
+    }));
+  }
+
+  async function openLedgerScreen() {
+    const form = document.getElementById("ledgerUnlockForm");
+    const help = document.getElementById("ledgerLockHelp");
+    const status = document.getElementById("ledgerLockStatus");
+    const password = document.getElementById("ledgerPassphrase");
+    const confirmPassword = document.getElementById("ledgerConfirmPassphrase");
+    const confirmField = document.getElementById("ledgerConfirmField");
+    const unlock = document.getElementById("ledgerUnlock");
+    const legacyExport = document.getElementById("ledgerLegacyExport");
+    const legacyArchiveExport = document.getElementById("ledgerLegacyArchiveExport");
+    try {
+      const legacy = readLegacyLedger();
+      legacyExport.hidden = legacy[STORAGE_KEY] === undefined;
+      legacyArchiveExport.hidden = Object.keys(legacy).length === 0;
+      legacyExport.addEventListener("click", exportLegacyLedger);
+      legacyArchiveExport.addEventListener("click", () => downloadEarlierRecords([readLegacyLedger()]));
+      if (!isSecureContext || !crypto.subtle || !window.indexedDB) {
+        status.textContent = "Open Rent Ledger over HTTPS or on desktop localhost to use encrypted browser storage.";
+        return;
+      }
+
+      vault = await RentLedgerVault.open();
+      let creating = !(await vault.exists());
+      function showForm() {
+        form.hidden = false;
+        confirmField.hidden = !creating;
+        confirmPassword.required = creating;
+        password.autocomplete = creating ? "new-password" : "current-password";
+        unlock.textContent = creating ? "Protect and open ledger" : "Unlock ledger";
+        help.textContent = creating
+          ? "Choose a passphrase of at least 12 characters. Keep it somewhere safe so you can open this browser’s ledger again."
+          : "Enter the passphrase for the ledger saved in this browser.";
+      }
+      showForm();
+      status.textContent = creating && !legacyArchiveExport.hidden
+        ? "Close any older Rent Ledger tabs. Existing records will migrate when you set the passphrase."
+        : "";
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (unlock.disabled) return;
+        const passphrase = password.value;
+        if (creating && (passphrase.trim().length < 12 || passphrase !== confirmPassword.value)) {
+          status.textContent = "Use at least 12 characters and enter the same passphrase twice.";
+          return;
+        }
+        unlock.disabled = true;
+        status.textContent = creating ? "Protecting browser records…" : "Unlocking ledger…";
+        try {
+          const legacy = readLegacyLedger();
+          const utilityDrafts = readLegacyUtilityInputs();
+          const snapshot = await withVaultWrite(async () => {
+            if (creating) {
+              const initialValues = addLegacyUtilityInputs(initialLedgerValues(legacy), utilityDrafts);
+              return vault.create(passphrase, initialValues);
+            }
+            const base = await vault.unlock(passphrase);
+            const values = addLegacyUtilityInputs(archiveEarlierRecords(base.values, legacy), utilityDrafts);
+            if (values === base.values) return base;
+            await commitVault(base, values);
+            const verified = await vault.read();
+            if (JSON.stringify(verified.values) !== JSON.stringify(values)) {
+              throw new Error("Earlier browser records could not be verified.");
+            }
+            return verified;
+          });
+          const preliminaryState = readSavedLedger(snapshot);
+          const currentLegacy = readLegacyLedger();
+          const verifiedLegacy = containsEarlierRecords(snapshot.values, currentLegacy);
+          if (verifiedLegacy) {
+            Object.keys(currentLegacy).forEach((key) => localStorage.removeItem(key));
+          }
+          for (const [key, raw] of Object.entries(utilityDrafts)) {
+            if (sessionStorage.getItem(key) === raw) sessionStorage.removeItem(key);
+          }
+          sessionStorage.removeItem("rent-ledger:invoice-draft:v1");
+          vaultSnapshot = snapshot;
+          password.value = "";
+          confirmPassword.value = "";
+          init(preliminaryState);
+          if (!verifiedLegacy) {
+            showToast("An older tab saved another copy. Close older tabs, then lock and unlock to protect it.");
+          } else if (earlierBrowserRecords(snapshot.values).length) {
+            showToast("Earlier browser records are available in Settings under JSON Backup.");
+          }
+        } catch (error) {
+          if (error.name === "LedgerConflictError") {
+            creating = false;
+            showForm();
+            status.textContent = "A ledger was protected in another tab. Unlock it here.";
+          } else {
+            status.textContent = creating
+              ? "The ledger could not be protected. Earlier browser records were kept."
+              : "Unable to unlock the ledger. Check the passphrase and try again.";
+          }
+          unlock.disabled = false;
+        }
+      });
+      password.focus();
+    } catch (error) {
+      status.textContent = "Rent Ledger could not open browser storage. Earlier records are still available for export if present.";
+    }
+  }
+
+  function initialLedgerValues(legacy) {
+    try {
+      readSavedLedger({ values: legacy });
+      return legacy;
+    } catch (error) {
+      const values = { ...legacy };
+      delete values[STORAGE_KEY];
+      return archiveEarlierRecords(values, legacy);
+    }
+  }
+
+  function earlierBrowserRecords(values = vaultSnapshot.values) {
+    return JSON.parse(ledgerValue(EARLIER_RECORDS_KEY, values) || "[]");
+  }
+
+  function containsEarlierRecords(values, legacy) {
+    const entries = Object.entries(legacy);
+    const matches = (copy) => entries.every(([key, raw]) => copy[key] === raw);
+    return matches(values) || earlierBrowserRecords(values).some(matches);
+  }
+
+  function archiveEarlierRecords(values, legacy) {
+    if (containsEarlierRecords(values, legacy)) return values;
+    return { ...values, [EARLIER_RECORDS_KEY]: JSON.stringify([...earlierBrowserRecords(values), legacy]) };
+  }
+
+  function readLegacyUtilityInputs() {
+    return Object.fromEntries(Object.keys(sessionStorage)
+      .filter((key) => key.startsWith(UTILITY_INPUTS_PREFIX))
+      .map((key) => [key, sessionStorage.getItem(key)]));
+  }
+
+  function addLegacyUtilityInputs(values, copies) {
+    if (!Object.keys(copies).length) return values;
+    const drafts = savedUtilityInputs(values);
+    const unreadable = {};
+    for (const [key, raw] of Object.entries(copies)) {
+      try {
+        drafts[key] = normalizeUtilityCalculation(JSON.parse(raw));
+      } catch (error) {
+        unreadable[key] = raw;
+      }
+    }
+    return archiveEarlierRecords({ ...values, [UTILITY_DRAFTS_KEY]: JSON.stringify(drafts) }, unreadable);
+  }
+
+  function downloadEarlierRecords(records) {
+    downloadTextFile(`rent-ledger-earlier-records-${timestampForFile(new Date())}.json`, JSON.stringify(records, null, 2), "application/json");
+  }
+
+  function exportLegacyLedger() {
+    const values = readLegacyLedger();
+    try {
+      const ledger = readSavedLedger({ values }).state;
+      downloadTextFile(`rent-ledger-earlier-${timestampForFile(new Date())}.json`, JSON.stringify(ledger, null, 2), "application/json");
+    } catch (error) {
+      downloadEarlierRecords([values]);
+      document.getElementById("ledgerLockStatus").textContent = "The earlier ledger is unreadable. Its original records were exported.";
+    }
+  }
+
+  function init(initial) {
+    state = initial.state;
+    observedLedgerValue = initial.value;
+    observedStateReplacementToken = initial.token;
+    appSettings = loadAppSettings();
+    selectedTenantId = firstActiveTenantId() || state.tenants[0]?.id || "";
+    tenantEditorId = selectedTenantId;
+    draft = createBlankInvoice(selectedTenantId);
+    utilityPropertyId = state.properties[0].id;
+    cycleUtilityCalculation = normalizeUtilityCalculation(draft.utilityCalculation);
+    currentWorkflow = workflowFromInvoiceType(draft.invoiceType);
+    window.addEventListener("storage", handleStorageChange);
     bindElements();
     bindEvents();
     fillLandlordForm();
@@ -116,6 +303,8 @@
     registerServiceWorker();
     setInitialView();
     renderSplash();
+    document.getElementById("ledgerLock").hidden = true;
+    document.getElementById("app").hidden = false;
   }
 
   function bindElements() {
@@ -250,6 +439,7 @@
       "backupCount",
       "backupLatest",
       "backupSnapshot",
+      "exportEarlierRecords",
       "restoreLatestBackup",
       "exportInvoiceCsv",
       "exportTenantStatementCsv",
@@ -299,6 +489,12 @@
   }
 
   function bindEvents() {
+    document.getElementById("lockLedger").addEventListener("click", async () => {
+      if (!confirmDiscardInvoiceDraft()) return;
+      if (!await flushUtilityInputs()) return;
+      clearInvoiceDraft();
+      window.location.reload();
+    });
     document.querySelectorAll(".nav-tab").forEach((button) => {
       button.addEventListener("click", () => setView(button.dataset.view));
     });
@@ -502,6 +698,7 @@
       els.importBackupButton.addEventListener("click", () => els.importBackup.click());
     }
     if (els.importBackup) els.importBackup.addEventListener("change", importBackup);
+    els.exportEarlierRecords.addEventListener("click", () => downloadEarlierRecords(earlierBrowserRecords()));
     els.backupSnapshot.addEventListener("change", () => {
       els.restoreLatestBackup.disabled = !els.backupSnapshot.value;
     });
@@ -1164,7 +1361,7 @@
     }
   }
 
-  function setTenantActive(id, active) {
+  async function setTenantActive(id, active) {
     const tenant = state.tenants.find((item) => item.id === id);
     if (!tenant) return;
     tenant.active = active;
@@ -1173,7 +1370,7 @@
       draft = createBlankInvoice(selectedTenantId);
     }
     if (tenantEditorId === id) fillTenantForm(id);
-    if (!saveState(active ? "Activated tenant" : "Deactivated tenant")) return;
+    if (!await saveState(active ? "Activated tenant" : "Deactivated tenant")) return;
     renderAll();
     showToast(`${tenant.name} marked ${active ? "active" : "inactive"}.`);
   }
@@ -1212,7 +1409,7 @@
     if (options.some((option) => option.value === selected)) select.value = selected;
   }
 
-  function saveProperty(event) {
+  async function saveProperty(event) {
     event.preventDefault();
     const name = els.propertyName.value.trim();
     if (!name) return;
@@ -1227,7 +1424,7 @@
     const property = existing || { id: cryptoId(), name };
     if (existing) existing.name = name;
     else state.properties.push(property);
-    if (!saveState(existing ? "Renamed property" : "Added property")) return;
+    if (!await saveState(existing ? "Renamed property" : "Added property")) return;
     renderAll();
     els.propertyEditor.value = property.id;
     els.propertyName.value = property.name;
@@ -1497,14 +1694,10 @@
     if (key === utilityInputKey) return;
     utilityInputKey = key;
     cycleUtilityCalculation = normalizeUtilityCalculation(null);
-    try {
-      const saved = sessionStorage.getItem(key);
-      if (saved) {
-        cycleUtilityCalculation = normalizeUtilityCalculation(JSON.parse(saved));
-        return;
-      }
-    } catch (error) {
-      console.warn("Unable to load property utility inputs.", error);
+    const saved = utilityInputs.get(key) || savedUtilityInputs()[key];
+    if (saved) {
+      cycleUtilityCalculation = normalizeUtilityCalculation(saved);
+      return;
     }
     const prior = state.invoices.find((invoice) =>
       invoice.propertyId === property.id &&
@@ -1516,11 +1709,70 @@
 
   function captureUtilityInputs() {
     cycleUtilityCalculation = normalizeUtilityCalculation(readCycleUtilityCalculation());
+    if (!utilityInputKey) return;
+    utilityInputs.set(utilityInputKey, cycleUtilityCalculation);
+    pendingUtilityInputs.set(utilityInputKey, cycleUtilityCalculation);
+    updateUnloadWarning();
+    clearTimeout(utilitySaveTimer);
+    utilitySaveTimer = window.setTimeout(flushUtilityInputs, 200);
+  }
+
+  function savedUtilityInputs(values = vaultSnapshot.values) {
     try {
-      if (utilityInputKey) sessionStorage.setItem(utilityInputKey, JSON.stringify(cycleUtilityCalculation));
+      return JSON.parse(ledgerValue(UTILITY_DRAFTS_KEY, values) || "{}") || {};
     } catch (error) {
-      console.warn("Unable to keep property utility inputs after reload.", error);
+      console.warn("Unable to read saved utility inputs.", error);
+      return {};
     }
+  }
+
+  function flushUtilityInputs() {
+    clearTimeout(utilitySaveTimer);
+    utilityWrite = utilityWrite.then(async () => {
+      if (!pendingUtilityInputs.size) return true;
+      const updates = new Map(pendingUtilityInputs);
+      const token = observedStateReplacementToken;
+      try {
+        const saved = await withVaultWrite(async () => {
+          const base = await refreshVault();
+          if (token !== readStateReplacementToken()) return false;
+          await commitVault(base, withUtilityInputs(base.values, updates));
+          return true;
+        });
+        if (!saved) {
+          showToast("The ledger was replaced before these utility inputs could be saved. Review the new ledger before billing.");
+          return false;
+        }
+        clearCommittedUtilityInputs(updates);
+        return true;
+      } catch (error) {
+        console.warn("Unable to save encrypted utility inputs.", error);
+        showToast("Utility inputs could not be saved. Check browser storage and retry.");
+        return false;
+      }
+    });
+    return utilityWrite;
+  }
+
+  function withUtilityInputs(values, updates) {
+    if (!updates.size) return values;
+    const drafts = { ...savedUtilityInputs(values), ...Object.fromEntries(updates) };
+    return { ...values, [UTILITY_DRAFTS_KEY]: JSON.stringify(drafts) };
+  }
+
+  function clearCommittedUtilityInputs(updates) {
+    for (const [key, input] of updates) {
+      if (pendingUtilityInputs.get(key) === input) pendingUtilityInputs.delete(key);
+    }
+    updateUnloadWarning();
+  }
+
+  function clearUtilityInputs() {
+    clearTimeout(utilitySaveTimer);
+    utilityInputKey = "";
+    utilityInputs.clear();
+    pendingUtilityInputs.clear();
+    updateUnloadWarning();
   }
 
   function applyUtilityInputsToNewDraft() {
@@ -1649,7 +1901,7 @@
   async function finalizeCreatedInvoices(invoices, options) {
     if (!invoices.length) return false;
     const { workflow, saveReason, driveActionLabel, driveSuccessMessage, localMessage } = options;
-    if (!saveState(saveReason)) return false;
+    if (!await saveState(saveReason)) return false;
     selectInvoiceForWorkflow(invoices[0], workflow);
     renderAll();
     setView(workflow, { preserveDraft: true });
@@ -2531,7 +2783,6 @@
     emailDialogState = {
       invoiceId: invoice.id,
       fingerprint: invoiceReviewFingerprint(invoice, tenant, state.landlord),
-      storageValue: localStorage.getItem(STORAGE_KEY) || "",
       purpose: selectedPurpose,
       returnFocus: document.activeElement,
     };
@@ -2715,7 +2966,7 @@
     emailSendInFlight = true;
     updateEmailDialogControls();
     try {
-      let invoice = assertEmailDialogCurrent();
+      let invoice = await assertEmailDialogCurrent();
       const tenant = getTenant(invoice.tenantId);
       const purpose = els.emailPurpose.value;
       const from = validateEmailAddress(els.emailFrom.value, "Landlord From address");
@@ -2743,7 +2994,7 @@
         updateEmailDialogAccount();
       }
 
-      invoice = assertEmailDialogCurrent();
+      invoice = await assertEmailDialogCurrent();
       const reviewedMessage = buildInvoiceEmail(purpose, invoice);
       const attachment = reviewedMessage.attachPdf
         ? {
@@ -2752,7 +3003,7 @@
           }
         : null;
       const raw = await buildGmailRawMessage({ from, to, subject, body, attachment });
-      assertEmailDialogCurrent();
+      await assertEmailDialogCurrent();
       setEmailDialogStatus(`Sending through Gmail as ${emailAccountEmail}...`);
       let response;
       let responseBody;
@@ -2810,7 +3061,9 @@
     }
   }
 
-  function assertEmailDialogCurrent() {
+  async function assertEmailDialogCurrent() {
+    await localWrite;
+    await refreshVault();
     if (!emailDialogState) throw new Error("Close and reopen the email review.");
     if (stateReplacementIsPending()) {
       throw new Error("Data was replaced in another tab. Close this email and review the current invoice before sending.");
@@ -2882,7 +3135,7 @@
 
   function storedEmailInvoiceFingerprint(invoiceId) {
     try {
-      const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+      const stored = JSON.parse(ledgerValue(STORAGE_KEY) || "{}");
       const invoices = Array.isArray(stored.invoices) ? stored.invoices : [];
       const tenants = Array.isArray(stored.tenants) ? stored.tenants : [];
       const invoice = invoices.find((item) => item?.id === invoiceId);
@@ -3101,8 +3354,9 @@
 
   async function persistEmailAudit(details) {
     try {
-      return (await withDriveStateLock(() => {
-        const value = localStorage.getItem(STORAGE_KEY);
+      return (await withDriveStateLock(() => withVaultWrite(async () => {
+        const base = await refreshVault();
+        const value = ledgerValue(STORAGE_KEY);
         const latest = readFullBackup(value);
         const token = readStateReplacementToken();
         latest.closedPeriods = readCanonicalClosedPeriods(latest.closedPeriods);
@@ -3120,14 +3374,14 @@
           recipient: String(details.recipient || ""),
         };
         const entries = [event, ...readLocalEmailAudit(token)].slice(0, MAX_AUDIT_EVENTS);
-        localStorage.setItem(EMAIL_AUDIT_KEY, JSON.stringify({ token, entries }));
+        await commitVault(base, { ...base.values, [EMAIL_AUDIT_KEY]: JSON.stringify({ token, entries }) });
         latest.auditEvents = mergeAuditEvents(latest.auditEvents, entries);
         state.auditEvents = mergeAuditEvents(state.auditEvents, latest.auditEvents);
         stateWriteRevision += 1;
         renderAuditTrail();
         if (sameLedger) queueDriveSync(event.message);
         return true;
-      })) === true;
+      }))) === true;
     } catch (error) {
       console.warn("Email was sent, but its local audit event could not be saved.", error);
       return false;
@@ -3178,7 +3432,7 @@
 
   async function saveInvoice(event) {
     event.preventDefault();
-    const invoice = persistCurrentInvoice("Saved invoice");
+    const invoice = await persistCurrentInvoice("Saved invoice");
     if (!invoice) return;
     renderAll();
     const uploadDraftRevision = draftEditRevision;
@@ -3199,7 +3453,7 @@
     showToast(driveSaved ? "Invoice saved to browser and Drive." : "Invoice saved locally. Drive save skipped.");
   }
 
-  function persistCurrentInvoice(reason) {
+  async function persistCurrentInvoice(reason) {
     syncDraftFromForm();
 
     if (!draft.tenantId) {
@@ -3254,7 +3508,7 @@
 
     selectedInvoiceId = invoice.id;
     draft = clone(invoice);
-    if (!saveState(reason)) return null;
+    if (!await saveState(reason)) return null;
     clearInvoiceDraft();
     return invoice;
   }
@@ -3319,7 +3573,7 @@
     reopenInvoice(invoiceId);
   }
 
-  function openPaymentDialog(invoiceId) {
+  async function openPaymentDialog(invoiceId) {
     const invoice = state.invoices.find((item) => item.id === invoiceId);
     if (!invoice) return;
     const balance = calculateTotal(invoice);
@@ -3328,7 +3582,7 @@
       invoice.status = "paid";
       clearInvoiceDriveMetadata(invoice);
       invoice.updatedAt = new Date().toISOString();
-      if (!saveState("Marked invoice paid")) return;
+      if (!await saveState("Marked invoice paid")) return;
       updateDraftPayment(invoice);
       renderAll();
       showToast("Invoice marked paid.");
@@ -3366,7 +3620,7 @@
     opener?.focus({ preventScroll: true });
   }
 
-  function recordInvoicePayment(invoiceId, mode) {
+  async function recordInvoicePayment(invoiceId, mode) {
     const invoice = state.invoices.find((item) => item.id === invoiceId);
     if (!invoice) return;
     const balance = calculateTotal(invoice);
@@ -3375,7 +3629,7 @@
       invoice.status = "paid";
       clearInvoiceDriveMetadata(invoice);
       invoice.updatedAt = new Date().toISOString();
-      if (!saveState("Marked invoice paid")) return;
+      if (!await saveState("Marked invoice paid")) return;
       updateDraftPayment(invoice);
       renderAll();
       closePaymentDialog();
@@ -3406,7 +3660,7 @@
     invoice.status = calculateTotal(invoice) <= 0 ? "paid" : "partial";
     clearInvoiceDriveMetadata(invoice);
     invoice.updatedAt = new Date().toISOString();
-    if (!saveState(invoice.status === "paid" ? "Marked invoice paid" : "Recorded partial payment")) return;
+    if (!await saveState(invoice.status === "paid" ? "Marked invoice paid" : "Recorded partial payment")) return;
     updateDraftPayment(invoice);
     renderAll();
     closePaymentDialog();
@@ -3438,7 +3692,7 @@
     )}. Choose Full to pay the remaining balance or enter a partial amount.`;
   }
 
-  function reopenInvoice(invoiceId) {
+  async function reopenInvoice(invoiceId) {
     const invoice = state.invoices.find((item) => item.id === invoiceId);
     if (!invoice) return;
     if (!confirmLockedInvoiceChange(invoice, "reopen this invoice")) return;
@@ -3446,13 +3700,13 @@
     invoice.payments = [];
     clearInvoiceDriveMetadata(invoice);
     invoice.updatedAt = new Date().toISOString();
-    if (!saveState("Reopened invoice")) return;
+    if (!await saveState("Reopened invoice")) return;
     updateDraftPayment(invoice);
     renderAll();
     showToast("Invoice reopened.");
   }
 
-  function handleInvoiceHistoryClick(event) {
+  async function handleInvoiceHistoryClick(event) {
     const paidButton = event.target.closest("[data-toggle-paid-invoice]");
     const loadButton = event.target.closest("[data-load-invoice]");
     const deleteButton = event.target.closest("[data-delete-invoice]");
@@ -3484,13 +3738,13 @@
       if (!confirmLockedInvoiceChange(invoice, "delete this invoice")) return;
       state.invoices = state.invoices.filter((invoice) => invoice.id !== id);
       if (selectedInvoiceId === id) startNewInvoice(currentWorkflow, { discardConfirmed: true });
-      if (!saveState("Deleted invoice")) return;
+      if (!await saveState("Deleted invoice")) return;
       renderAll();
       showToast("Invoice deleted.");
     }
   }
 
-  function clearPaidInvoices() {
+  async function clearPaidInvoices() {
     const paidInvoices = state.invoices.filter((invoice) => invoice.status === "paid");
     const retainedDepositInvoices = paidInvoices.filter(invoiceIncludesSecurityDeposit);
     const deletablePaidInvoices = paidInvoices.filter((invoice) => !invoiceIncludesSecurityDeposit(invoice));
@@ -3523,7 +3777,7 @@
       startNewInvoice(currentWorkflow, { discardConfirmed: true });
     }
     if (
-      !saveState(
+      !await saveState(
         `Deleted ${paidCount} paid non-deposit invoice${paidCount === 1 ? "" : "s"}; retained ${
           retainedDepositInvoices.length
         } paid security deposit invoice${retainedDepositInvoices.length === 1 ? "" : "s"}`
@@ -3543,7 +3797,7 @@
     );
   }
 
-  function saveTenant(event) {
+  async function saveTenant(event) {
     event.preventDefault();
     const id = els.tenantId.value || cryptoId();
     const existingTenant = state.tenants.find((item) => item.id === id);
@@ -3589,7 +3843,7 @@
         draft = createBlankInvoice(selectedTenantId);
       }
     }
-    if (!saveState("Saved tenant")) return;
+    if (!await saveState("Saved tenant")) return;
     fillTenantForm(id);
     renderAll();
     showToast("Tenant saved.");
@@ -3634,7 +3888,7 @@
     els.deleteTenant.disabled = !tenant.id;
   }
 
-  function deleteTenant() {
+  async function deleteTenant() {
     const id = els.tenantId.value;
     if (!id) return;
     const invoiceCount = state.invoices.filter((invoice) => invoice.tenantId === id).length;
@@ -3647,7 +3901,7 @@
     if (selectedTenantId === id) selectedTenantId = firstActiveTenantId() || "";
     tenantEditorId = selectedTenantId;
     if (draft.tenantId === id) draft = createBlankInvoice(selectedTenantId);
-    if (!saveState("Deleted tenant")) return;
+    if (!await saveState("Deleted tenant")) return;
     fillTenantForm(selectedTenantId);
     renderAll();
     showToast("Tenant deleted.");
@@ -3661,7 +3915,7 @@
     els.paymentInstructions.value = state.landlord.paymentInstructions || "";
   }
 
-  function saveLandlord(event) {
+  async function saveLandlord(event) {
     event.preventDefault();
     state.landlord = {
       name: els.landlordName.value.trim(),
@@ -3670,7 +3924,7 @@
       phone: formatPhoneNumber(els.landlordPhone.value),
       paymentInstructions: els.paymentInstructions.value.trim(),
     };
-    if (!saveState("Saved settings")) return;
+    if (!await saveState("Saved settings")) return;
     renderInvoicePreview();
     showToast("Settings saved.");
   }
@@ -4149,10 +4403,8 @@
 
   function markDirty() {
     draftEditRevision += 1;
-    if (!draftIsDirty) {
-      draftIsDirty = true;
-      window.addEventListener("beforeunload", warnBeforeClosingDraft);
-    }
+    draftIsDirty = true;
+    updateUnloadWarning();
     if (selectedInvoiceId) clearInvoiceDriveMetadata(draft);
     els.saveState.textContent = invoiceStatusLabel();
     els.invoiceStatus.textContent = invoiceStatusLabel();
@@ -4167,9 +4419,17 @@
     event.returnValue = true;
   }
 
+  function updateUnloadWarning() {
+    if (draftIsDirty || pendingUtilityInputs.size || document.getElementById("app").inert) {
+      window.addEventListener("beforeunload", warnBeforeClosingDraft);
+    } else {
+      window.removeEventListener("beforeunload", warnBeforeClosingDraft);
+    }
+  }
+
   function clearInvoiceDraft() {
     draftIsDirty = false;
-    window.removeEventListener("beforeunload", warnBeforeClosingDraft);
+    updateUnloadWarning();
   }
 
   function setSavedStateLabel(driveSaved) {
@@ -4209,9 +4469,6 @@
     if (selectedInvoiceId === invoice.id && options.updateDraft !== false) {
       draft = clone(invoice);
     }
-    if (options.write !== false) {
-      if (!writeLocalState("Saved invoice to Drive")) return null;
-    }
     return invoice;
   }
 
@@ -4230,24 +4487,48 @@
     });
   }
 
-  function loadState() {
-    let value = null;
+  function ledgerValue(key, values = vaultSnapshot.values) {
+    return values[key] ?? null;
+  }
+
+  function readSavedLedger(snapshot = vaultSnapshot) {
+    const value = ledgerValue(STORAGE_KEY, snapshot.values);
+    const token = ledgerValue(STATE_REPLACEMENT_KEY, snapshot.values) || "";
+    const loadedState = stateFromStorageValue(value);
+    loadedState.closedPeriods = readCanonicalClosedPeriods(loadedState.closedPeriods, snapshot.values);
+    loadedState.auditEvents = mergeAuditEvents(loadedState.auditEvents, readLocalEmailAudit(token, snapshot.values));
+    return { state: loadedState, value, token };
+  }
+
+  async function refreshVault() {
+    const latest = await vault.read();
+    if (latest.revision > vaultSnapshot.revision) vaultSnapshot = latest;
+    return vaultSnapshot;
+  }
+
+  function withVaultWrite(callback) {
+    return navigator.locks?.request
+      ? navigator.locks.request("rent-ledger-vault-write", callback)
+      : callback();
+  }
+
+  async function commitVault(base, values) {
+    const committed = await vault.commit(base, values);
+    if (committed.revision >= vaultSnapshot.revision) vaultSnapshot = committed;
     try {
-      value = localStorage.getItem(STORAGE_KEY);
-      const loadedState = stateFromStorageValue(value);
-      loadedState.closedPeriods = readCanonicalClosedPeriods(loadedState.closedPeriods);
-      return { state: loadedState, value };
+      localStorage.setItem(VAULT_NOTICE_KEY, String(committed.revision));
     } catch (error) {
-      console.warn("Unable to load saved Rent Ledger data.", error);
-      const fallbackState = clone(defaultState);
-      fallbackState.closedPeriods = readCanonicalClosedPeriods(fallbackState.closedPeriods);
-      return { state: fallbackState, value };
+      console.warn("Other tabs could not be notified of the ledger save.", error);
     }
+    return committed;
   }
 
   function stateFromStorageValue(stored) {
     if (!stored) return clone(defaultState);
     const parsed = JSON.parse(stored);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("The saved ledger is unreadable.");
+    }
     return normalizeState({
       landlord: { ...defaultState.landlord, ...(parsed.landlord || {}) },
       properties: parsed.properties,
@@ -4258,33 +4539,14 @@
     });
   }
 
-  function readCanonicalClosedPeriods(fallback = [], options = {}) {
+  function readCanonicalClosedPeriods(fallback = [], values = vaultSnapshot.values) {
     try {
-      const stored = localStorage.getItem(CLOSED_PERIODS_KEY);
-      const closedPeriods =
-        stored === null
-          ? normalizeClosedPeriods(fallback)
-          : normalizeClosedPeriods(JSON.parse(stored));
-      if (stored === null && options.initialize !== false) {
-        localStorage.setItem(CLOSED_PERIODS_KEY, JSON.stringify(closedPeriods));
-      }
-      return closedPeriods;
+      const stored = ledgerValue(CLOSED_PERIODS_KEY, values);
+      return normalizeClosedPeriods(stored === null ? fallback : JSON.parse(stored));
     } catch (error) {
       console.warn("Unable to load canonical closed periods.", error);
-      const closedPeriods = normalizeClosedPeriods(fallback);
-      try {
-        localStorage.setItem(CLOSED_PERIODS_KEY, JSON.stringify(closedPeriods));
-      } catch (repairError) {
-        console.warn("Unable to repair canonical closed periods.", repairError);
-      }
-      return closedPeriods;
+      return normalizeClosedPeriods(fallback);
     }
-  }
-
-  function persistCanonicalClosedPeriods(periods = state.closedPeriods) {
-    const closedPeriods = normalizeClosedPeriods(periods);
-    localStorage.setItem(CLOSED_PERIODS_KEY, JSON.stringify(closedPeriods));
-    return closedPeriods;
   }
 
   function refreshCanonicalClosedPeriods() {
@@ -4293,32 +4555,14 @@
   }
 
   function readStateReplacementToken() {
-    try {
-      return localStorage.getItem(STATE_REPLACEMENT_KEY) || "";
-    } catch (error) {
-      console.warn("Unable to read the state replacement marker.", error);
-      return "";
-    }
+    return ledgerValue(STATE_REPLACEMENT_KEY) || "";
   }
 
   function stateReplacementIsPending() {
     return externalReplacementPending || readStateReplacementToken() !== observedStateReplacementToken;
   }
 
-  function readConsistentStateSnapshot() {
-    let snapshot;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const tokenBefore = readStateReplacementToken();
-      const loaded = loadState();
-      const tokenAfter = readStateReplacementToken();
-      loaded.state.auditEvents = mergeAuditEvents(loaded.state.auditEvents, readLocalEmailAudit(tokenAfter));
-      snapshot = { ...loaded, token: tokenAfter, stable: tokenBefore === tokenAfter };
-      if (snapshot.stable) return snapshot;
-    }
-    return snapshot;
-  }
-
-  function ledgerDataChanged(value = localStorage.getItem(STORAGE_KEY)) {
+  function ledgerDataChanged(value = ledgerValue(STORAGE_KEY)) {
     if (value === observedLedgerValue) return false;
     try {
       const content = (raw) => {
@@ -4335,74 +4579,63 @@
     }
   }
 
-  function publishStateReplacement(reason) {
-    const token = JSON.stringify({
-      id: cryptoId(),
-      replacedAt: new Date().toISOString(),
-      reason: String(reason || "Replaced local data"),
-    });
-    localStorage.setItem(STATE_REPLACEMENT_KEY, token);
-    observedStateReplacementToken = token;
-    externalReplacementPending = false;
-  }
-
   function reloadAfterExternalStateReplacement(message = "Data was replaced in another tab. The current saved state was reloaded instead of overwriting it.") {
-    const replacementSnapshot = readConsistentStateSnapshot();
-    if (!replacementSnapshot.stable) {
-      externalReplacementPending = true;
-      showToast("Data is still being replaced in another tab. Save was stopped; try again in a moment.");
-      return false;
-    }
-
-    state = replacementSnapshot.state;
-    observedLedgerValue = replacementSnapshot.value;
-    clearInvoiceDraft();
-    selectedTenantId = firstActiveTenantId() || state.tenants[0]?.id || "";
-    selectedInvoiceId = "";
-    tenantEditorId = selectedTenantId;
-    draft = createBlankInvoice(selectedTenantId, currentWorkflow);
-    cycleUtilityCalculation = normalizeUtilityCalculation(draft.utilityCalculation);
-    if (paymentDialogInvoiceId) closePaymentDialog();
-    observedStateReplacementToken = replacementSnapshot.token;
+    const replacement = readSavedLedger();
+    state = replacement.state;
+    observedLedgerValue = replacement.value;
+    if (observedStateReplacementToken !== replacement.token) clearUtilityInputs();
+    observedStateReplacementToken = replacement.token;
     externalReplacementPending = false;
-    fillLandlordForm();
-    fillTenantForm(selectedTenantId);
-    renderAll();
+    resetLedgerForms();
     showToast(message);
     return true;
   }
 
-  function handleStorageChange(event) {
+  function resetLedgerForms() {
+    clearInvoiceDraft();
+    selectedTenantId = firstActiveTenantId() || state.tenants[0]?.id || "";
+    selectedInvoiceId = "";
+    draft = createBlankInvoice(selectedTenantId, currentWorkflow);
+    cycleUtilityCalculation = normalizeUtilityCalculation(draft.utilityCalculation);
+    if (paymentDialogInvoiceId) closePaymentDialog();
+    fillLandlordForm();
+    fillTenantForm(selectedTenantId);
+    renderAll();
+  }
+
+  async function handleStorageChange(event) {
     if (event.storageArea && event.storageArea !== localStorage) return;
     if (event.oldValue === event.newValue) return;
-
-    if (event.key === STATE_REPLACEMENT_KEY) {
-      if (event.newValue === observedStateReplacementToken) return;
-      externalReplacementPending = true;
-      if (els.toast) {
-        showToast("Data was replaced in another Rent Ledger tab. Open forms are preserved, but reload before saving.");
-      }
+    if (event.key === STORAGE_KEY && event.newValue) {
+      showToast("An older tab saved another copy. Close older tabs, then lock and unlock to protect it.");
       return;
     }
-
-    if (event.key === EMAIL_AUDIT_KEY && els.auditTrailList && !stateReplacementIsPending()) {
-      mergeLatestAuditEvents();
-      renderAuditTrail();
-      return;
-    }
-    if (event.key !== CLOSED_PERIODS_KEY) return;
+    if (event.key !== VAULT_NOTICE_KEY) return;
 
     try {
+      await refreshVault();
+      await localWrite;
+      const periods = JSON.stringify(state.closedPeriods);
+      if (stateReplacementIsPending()) {
+        if (!externalReplacementPending) {
+          externalReplacementPending = true;
+          showToast("Data was replaced in another Rent Ledger tab. Open forms are preserved, but reload before saving.");
+        }
+        return;
+      }
+      mergeLatestAuditEvents();
+      renderAuditTrail();
       refreshCanonicalClosedPeriods();
-      stateWriteRevision += 1;
-      const summary = currentCycleSummary();
-      renderPeriodLocks(summary);
-      renderOverview(summary);
-      if (els.toast) {
+      if (periods !== JSON.stringify(state.closedPeriods)) {
+        stateWriteRevision += 1;
+        const summary = currentCycleSummary();
+        renderPeriodLocks(summary);
+        renderOverview(summary);
         showToast("Period safeguards updated from another Rent Ledger tab. Open forms were left unchanged.");
       }
+      renderBackupStatus();
     } catch (error) {
-      console.warn("Unable to apply closed periods from another tab.", error);
+      console.warn("Unable to refresh encrypted records from another tab.", error);
     }
   }
 
@@ -4445,56 +4678,101 @@
     }
   }
 
-  function saveState(reason = "Saved data", options = {}) {
-    if (!writeLocalState(reason, options)) return false;
+  async function saveState(reason = "Saved data", options = {}) {
+    if (!await writeLocalState(reason, options)) return false;
     queueDriveSync(reason);
     return true;
   }
 
-  function writeLocalState(reason = "Saved data", options = {}) {
-    if (!options.stateReplacement && stateReplacementIsPending()) {
-      reloadAfterExternalStateReplacement();
-      return false;
-    }
-    if (!options.stateReplacement && ledgerDataChanged()) {
-      reloadAfterExternalStateReplacement("Saved records changed in another tab. Reloaded the current ledger. Review it before trying again.");
-      return false;
-    }
+  function writeLocalState(reason, options = {}) {
+    const app = document.getElementById("app");
+    app.inert = true;
+    updateUnloadWarning();
+    const basePeriods = ledgerValue(CLOSED_PERIODS_KEY);
+    const pendingPeriods = options.persistClosedPeriods ? normalizeClosedPeriods((options.replacement || state).closedPeriods) : null;
+    const pending = localWrite.then(() => persistLocalState(reason, options, basePeriods, pendingPeriods)).finally(() => {
+      if (localWrite === pending) {
+        app.inert = false;
+        updateUnloadWarning();
+      }
+    });
+    localWrite = pending;
+    return pending;
+  }
 
-    const previousPeriods = options.persistClosedPeriods ? localStorage.getItem(CLOSED_PERIODS_KEY) : null;
+  async function persistLocalState(reason, options, basePeriods, pendingPeriods) {
     try {
-      state.closedPeriods = options.persistClosedPeriods
-        ? persistCanonicalClosedPeriods(state.closedPeriods)
-        : refreshCanonicalClosedPeriods();
-      if (!options.stateReplacement) mergeLatestAuditEvents();
-      if (options.audit !== false) recordAuditEvent(reason);
-      storeLedgerValue(JSON.stringify(state));
+      return await withVaultWrite(async () => {
+        const base = await refreshVault();
+        if (options.checkpoint && !ledgerMatchesCheckpoint(options.checkpoint)) return stopStaleReplacement();
+        if (!options.replacement && stateReplacementIsPending()) {
+          reloadAfterExternalStateReplacement();
+          return false;
+        }
+        if (!options.replacement &&
+          (ledgerDataChanged() || basePeriods !== ledgerValue(CLOSED_PERIODS_KEY))) {
+          reloadAfterExternalStateReplacement("Saved records changed in another tab. Reloaded the current ledger. Review it before trying again.");
+          return false;
+        }
+
+        const nextState = options.replacement || state;
+        const values = { ...base.values };
+        const backups = loadLocalBackups();
+        if (options.beforeReason) recordLocalBackup(backups, options.beforeReason, readSavedLedger(base).state);
+
+        nextState.closedPeriods = pendingPeriods ?? readCanonicalClosedPeriods(nextState.closedPeriods);
+        if (!options.replacement) mergeLatestAuditEvents();
+        recordAuditEvent(reason, nextState);
+        recordLocalBackup(backups, reason, nextState);
+        values[STORAGE_KEY] = JSON.stringify(nextState);
+        values[CLOSED_PERIODS_KEY] = JSON.stringify(nextState.closedPeriods);
+        values[BACKUP_KEY] = JSON.stringify(backups.slice(0, MAX_LOCAL_BACKUPS));
+        if (options.replacement) {
+          values[STATE_REPLACEMENT_KEY] = cryptoId();
+          delete values[EMAIL_AUDIT_KEY];
+          delete values[UTILITY_DRAFTS_KEY];
+        }
+
+        const utilityUpdates = new Map(pendingUtilityInputs);
+        const committed = await commitVault(base, options.replacement ? values : withUtilityInputs(values, utilityUpdates));
+        state = nextState;
+        observedLedgerValue = committed.values[STORAGE_KEY];
+        if (options.replacement) clearUtilityInputs();
+        else clearCommittedUtilityInputs(utilityUpdates);
+        observedStateReplacementToken = committed.values[STATE_REPLACEMENT_KEY] || "";
+        externalReplacementPending = false;
+        stateWriteRevision += 1;
+        renderBackupStatus();
+        renderAuditTrail();
+        renderPeriodLocks();
+        return true;
+      });
     } catch (error) {
-      if (options.stateReplacement) throw error;
-      if (options.persistClosedPeriods) restoreStorageValue(CLOSED_PERIODS_KEY, previousPeriods);
-      state = readConsistentStateSnapshot().state;
+      if (error.name === "LedgerConflictError") {
+        try {
+          await refreshVault();
+          reloadAfterExternalStateReplacement("Saved records changed in another tab. Reloaded the current ledger.");
+          return false;
+        } catch (refreshError) {
+          console.warn("Unable to reload the encrypted ledger.", refreshError);
+        }
+      }
+      if (!options.replacement) {
+        try {
+          state = readSavedLedger().state;
+        } catch (readError) {
+          console.warn("Unable to restore the last saved ledger in memory.", readError);
+        }
+      }
       console.error("Unable to save Rent Ledger data.", error);
-      showToast("Local save failed. Check browser storage and retry.");
+      showToast("Encrypted save failed. Check browser storage and retry.");
       return false;
     }
-    stateWriteRevision += 1;
-    if (options.stateReplacement) publishStateReplacement(reason);
-    recordLocalBackup(reason, state);
-    renderBackupStatus();
-    renderAuditTrail();
-    renderPeriodLocks();
-    return true;
   }
 
-  function storeLedgerValue(value) {
-    if (value === null) localStorage.removeItem(STORAGE_KEY);
-    else localStorage.setItem(STORAGE_KEY, value);
-    observedLedgerValue = value;
-  }
-
-  function readLocalEmailAudit(token = readStateReplacementToken()) {
+  function readLocalEmailAudit(token = readStateReplacementToken(), values = vaultSnapshot.values) {
     try {
-      const saved = JSON.parse(localStorage.getItem(EMAIL_AUDIT_KEY) || "null");
+      const saved = JSON.parse(ledgerValue(EMAIL_AUDIT_KEY, values) || "null");
       return saved?.token === token && Array.isArray(saved.entries) ? saved.entries : [];
     } catch (error) {
       console.warn("Unable to load email audit history.", error);
@@ -4504,7 +4782,7 @@
 
   function mergeLatestAuditEvents() {
     try {
-      const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+      const stored = JSON.parse(ledgerValue(STORAGE_KEY) || "{}");
       state.auditEvents = mergeAuditEvents(stored.auditEvents, readLocalEmailAudit(), state.auditEvents);
     } catch (error) {
       console.warn("Unable to merge the latest audit trail before saving.", error);
@@ -4536,19 +4814,16 @@
     return normalizeAuditEvents(merged);
   }
 
-  function exportBackup() {
-    refreshCanonicalClosedPeriods();
-    mergeLatestAuditEvents();
-    const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `rent-ledger-backup-${timestampForFile(new Date())}.json`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-    showToast("Backup exported.");
+  async function exportBackup() {
+    try {
+      await localWrite;
+      const saved = readSavedLedger(await refreshVault()).state;
+      downloadTextFile(`rent-ledger-backup-${timestampForFile(new Date())}.json`, JSON.stringify(saved, null, 2), "application/json");
+      showToast("Backup exported.");
+    } catch (error) {
+      console.warn("Unable to read the ledger for export.", error);
+      showToast("The browser backup could not be exported. Check browser storage and retry.");
+    }
   }
 
   function exportInvoiceCsv() {
@@ -4676,7 +4951,7 @@
     URL.revokeObjectURL(url);
   }
 
-  function recordAuditEvent(reason = "Saved data") {
+  function recordAuditEvent(reason, ledger) {
     const message = String(reason || "Saved data").trim();
     if (!message) return;
     const event = {
@@ -4684,10 +4959,10 @@
       createdAt: new Date().toISOString(),
       type: auditTypeForReason(message),
       message,
-      tenantCount: state.tenants.length,
-      invoiceCount: state.invoices.length,
+      tenantCount: ledger.tenants.length,
+      invoiceCount: ledger.invoices.length,
     };
-    state.auditEvents = [event, ...normalizeAuditEvents(state.auditEvents)].slice(0, MAX_AUDIT_EVENTS);
+    ledger.auditEvents = [event, ...normalizeAuditEvents(ledger.auditEvents)].slice(0, MAX_AUDIT_EVENTS);
   }
 
   function auditTypeForReason(reason) {
@@ -4755,7 +5030,7 @@
       .join("");
   }
 
-  function lockCurrentCycle() {
+  async function lockCurrentCycle() {
     refreshCanonicalClosedPeriods();
     const summary = currentCycleSummary();
     const periods = cycleLockPeriods(summary);
@@ -4779,7 +5054,7 @@
     }
 
     if (
-      !saveState(`Locked billing period${added.length === 1 ? "" : "s"} ${added.join(" and ")}`, {
+      !await saveState(`Locked billing period${added.length === 1 ? "" : "s"} ${added.join(" and ")}`, {
         persistClosedPeriods: true,
       })
     ) {
@@ -4789,7 +5064,7 @@
     showToast(`Locked ${added.join(" and ")}.`);
   }
 
-  function unlockCurrentCycle() {
+  async function unlockCurrentCycle() {
     refreshCanonicalClosedPeriods();
     const summary = currentCycleSummary();
     const lockedKeys = new Set(
@@ -4821,7 +5096,7 @@
     }
     state.closedPeriods = normalizeClosedPeriods(state.closedPeriods).filter((period) => !lockedKeys.has(period.normalized));
     if (
-      !saveState(
+      !await saveState(
         `Unlocked billing period${removedPeriods.length === 1 ? "" : "s"} ${removedPeriods
           .map((period) => period.label)
           .join(" and ")}`,
@@ -4840,7 +5115,7 @@
     unlockPeriod(unlockButton.dataset.unlockPeriod);
   }
 
-  function unlockPeriod(normalizedPeriod) {
+  async function unlockPeriod(normalizedPeriod) {
     refreshCanonicalClosedPeriods();
     const lockKey = periodLockKey(normalizedPeriod);
     const lockedPeriod = normalizeClosedPeriods(state.closedPeriods).find((period) => period.normalized === lockKey);
@@ -4864,7 +5139,7 @@
     state.closedPeriods = normalizeClosedPeriods(state.closedPeriods).filter(
       (period) => period.normalized !== lockedPeriod.normalized
     );
-    if (!saveState(`Unlocked billing period ${lockedPeriod.label}`, { persistClosedPeriods: true })) return;
+    if (!await saveState(`Unlocked billing period ${lockedPeriod.label}`, { persistClosedPeriods: true })) return;
     renderAll();
     showToast(`${lockedPeriod.label} unlocked.`);
   }
@@ -5042,14 +5317,14 @@
     try {
       if (!(await ensureDriveAccess(actionLabel))) return false;
       const saveArtifacts = async () => {
-        if (!prepareCurrentStateForDriveUpload()) return null;
+        if (!await prepareCurrentStateForDriveUpload()) return null;
         const plural = invoiceList.length === 1 ? "" : "s";
         renderDriveStatus(`Uploading app data and invoice PDF${plural} to Drive...`);
         if (!(await uploadDriveStateWithCurrentData())) return null;
         const transactionRevision = stateWriteRevision;
         const uploadedArtifacts = [];
         for (const invoice of invoiceList) {
-          if (!prepareCurrentStateForDriveUpload()) return null;
+          if (!await prepareCurrentStateForDriveUpload()) return null;
           if (stateWriteRevision !== transactionRevision) {
             renderDriveStatus("Drive PDF upload stopped because saved data changed during the batch.");
             return null;
@@ -5061,7 +5336,7 @@
           }
           const fingerprint = invoiceArtifactFingerprint(currentInvoice);
           const file = await uploadInvoicePdf(currentInvoice, createInvoicePdfBlob(currentInvoice));
-          if (!prepareCurrentStateForDriveUpload()) return null;
+          if (!await prepareCurrentStateForDriveUpload()) return null;
           const latestInvoice = state.invoices.find((item) => item.id === invoice.id);
           if (
             stateWriteRevision !== transactionRevision ||
@@ -5086,7 +5361,7 @@
         uploadedArtifacts.forEach((artifact) =>
           markInvoiceDriveSaved(artifact.id, artifact.file, { write: false, updateDraft: false })
         );
-        if (!writeLocalState(invoiceList.length === 1 ? "Saved invoice to Drive" : "Saved invoices to Drive")) {
+        if (!await writeLocalState(invoiceList.length === 1 ? "Saved invoice to Drive" : "Saved invoices to Drive")) {
           renderDriveStatus("Drive PDF upload finished, but newer replacement data was kept locally.");
           return null;
         }
@@ -5111,7 +5386,7 @@
             clearedMetadata = true;
           });
           if (clearedMetadata) {
-            if (!writeLocalState("Cleared stale Drive PDF metadata after a concurrent change")) return null;
+            if (!await writeLocalState("Cleared stale Drive PDF metadata after a concurrent change")) return null;
             await uploadDriveStateWithCurrentData();
           }
           renderDriveStatus("Drive PDF upload stopped because invoice data changed before the batch finished.");
@@ -5184,7 +5459,7 @@
   async function importDriveStateFile(file, fetchDriveState = driveApi, checkpoint = captureLedgerCheckpoint()) {
     const imported = await fetchDriveState(`/drive/v3/files/${encodeURIComponent(file.id)}?alt=media`);
     const replacement = readFullBackup(imported);
-    if (!replaceLedgerState(replacement, checkpoint, "Before Drive load", "Loaded from Google Drive")) return false;
+    if (!await replaceLedgerState(replacement, checkpoint, "Before Drive load", "Loaded from Google Drive")) return false;
 
     appSettings.driveStateFileId = file.id;
     appSettings.driveStateModifiedTime = file.modifiedTime || "";
@@ -5209,7 +5484,7 @@
   }
 
   async function uploadDriveStateWithCurrentData(replacementRetry = 0, options = {}) {
-    if (!prepareCurrentStateForDriveUpload()) return false;
+    if (!await prepareCurrentStateForDriveUpload()) return false;
     const folderId = await ensureDriveFolder();
     let fileId = appSettings.driveStateFileId;
     if (!fileId) {
@@ -5217,7 +5492,7 @@
       fileId = existing?.id || "";
     }
 
-    if (!prepareCurrentStateForDriveUpload()) return false;
+    if (!await prepareCurrentStateForDriveUpload()) return false;
     refreshCanonicalClosedPeriods();
     const uploadedStateRevision = stateWriteRevision;
     mergeLatestAuditEvents();
@@ -5259,12 +5534,14 @@
     const replacementPending = stateReplacementIsPending();
     const stateChanged = stateWriteRevision !== uploadedStateRevision;
     if (!replacementPending && !stateChanged) return true;
-    if (replacementPending) prepareCurrentStateForDriveUpload();
+    if (replacementPending) await prepareCurrentStateForDriveUpload();
     if (replacementRetry >= 2) return false;
     return uploadDriveStateWithCurrentData(replacementRetry + 1, options);
   }
 
-  function prepareCurrentStateForDriveUpload() {
+  async function prepareCurrentStateForDriveUpload() {
+    await localWrite;
+    await refreshVault();
     const replaced = stateReplacementIsPending();
     if (!replaced && !ledgerDataChanged()) return true;
     reloadAfterExternalStateReplacement("Saved records changed in another tab. Reloaded the current ledger.");
@@ -5809,8 +6086,8 @@
 
   function captureLedgerCheckpoint() {
     return {
-      data: localStorage.getItem(STORAGE_KEY),
-      periods: localStorage.getItem(CLOSED_PERIODS_KEY),
+      data: ledgerValue(STORAGE_KEY),
+      periods: ledgerValue(CLOSED_PERIODS_KEY),
       token: readStateReplacementToken(),
       draftRevision: draftEditRevision,
     };
@@ -5818,63 +6095,28 @@
 
   function ledgerMatchesCheckpoint(checkpoint) {
     return (
-      localStorage.getItem(STORAGE_KEY) === checkpoint.data &&
-      localStorage.getItem(CLOSED_PERIODS_KEY) === checkpoint.periods &&
+      ledgerValue(STORAGE_KEY) === checkpoint.data &&
+      ledgerValue(CLOSED_PERIODS_KEY) === checkpoint.periods &&
       readStateReplacementToken() === checkpoint.token &&
       draftEditRevision === checkpoint.draftRevision
     );
   }
 
-  function replaceLedgerState(replacement, checkpoint, backupReason, reason) {
-    if (!ledgerMatchesCheckpoint(checkpoint)) return stopStaleReplacement();
+  async function replaceLedgerState(replacement, checkpoint, backupReason, reason) {
+    if (!await writeLocalState(reason, {
+      persistClosedPeriods: true,
+      replacement,
+      checkpoint,
+      beforeReason: backupReason,
+    })) return false;
 
-    const previousState = state;
-    const previousLedgerValue = observedLedgerValue;
-    const savedState = checkpoint.data ? stateFromStorageValue(checkpoint.data) : clone(defaultState);
-    savedState.closedPeriods = readCanonicalClosedPeriods(savedState.closedPeriods);
-    savedState.auditEvents = mergeAuditEvents(savedState.auditEvents, readLocalEmailAudit(checkpoint.token));
-    if (!recordLocalBackup(backupReason, savedState)) {
-      showToast("The recovery snapshot could not be saved. The ledger was kept.");
-      return false;
-    }
-
-    if (!ledgerMatchesCheckpoint(checkpoint)) return stopStaleReplacement();
-    state = replacement;
-    try {
-      if (!writeLocalState(reason, { persistClosedPeriods: true, stateReplacement: true })) {
-        state = previousState;
-        return false;
-      }
-    } catch (error) {
-      state = previousState;
-      if (localStorage.getItem(STORAGE_KEY) !== checkpoint.data) storeLedgerValue(checkpoint.data);
-      observedLedgerValue = previousLedgerValue;
-      restoreStorageValue(CLOSED_PERIODS_KEY, checkpoint.periods);
-      restoreStorageValue(STATE_REPLACEMENT_KEY, checkpoint.token || null);
-      throw error;
-    }
-
-    clearInvoiceDraft();
-    selectedTenantId = firstActiveTenantId() || "";
-    selectedInvoiceId = "";
-    draft = createBlankInvoice(selectedTenantId, currentWorkflow);
-    cycleUtilityCalculation = normalizeUtilityCalculation(draft.utilityCalculation);
-    if (paymentDialogInvoiceId) closePaymentDialog();
-    fillLandlordForm();
-    fillTenantForm(selectedTenantId);
-    renderAll();
+    resetLedgerForms();
     return true;
   }
 
   function stopStaleReplacement() {
     showToast("Local data changed while the replacement was pending. Review it before trying again.");
     return false;
-  }
-
-  function restoreStorageValue(key, previous) {
-    if (localStorage.getItem(key) === previous) return;
-    if (previous === null) localStorage.removeItem(key);
-    else localStorage.setItem(key, previous);
   }
 
   function importBackup(event) {
@@ -5892,7 +6134,6 @@
             return;
           }
           refreshCanonicalClosedPeriods();
-          recordLocalBackup("Before tenant import", state);
           state = normalizeState({
             ...state,
             tenants: mergeImportedTenants(currentImportBaseTenants(), tenantImport),
@@ -5901,7 +6142,7 @@
           selectedTenantId = firstActiveTenantId() || "";
           selectedInvoiceId = "";
           draft = createBlankInvoice(selectedTenantId);
-          if (!saveState("Imported tenants")) return;
+          if (!await saveState("Imported tenants", { beforeReason: "Before tenant import" })) return;
           fillLandlordForm();
           fillTenantForm(selectedTenantId);
           renderAll();
@@ -5912,8 +6153,8 @@
         const replacement = readFullBackup(imported);
         const checkpoint = captureLedgerCheckpoint();
         if (!window.confirm("Import this backup and replace local Rent Ledger data?")) return;
-        await withDriveStateLock(() => {
-          if (!replaceLedgerState(replacement, checkpoint, "Before import", "Imported backup")) return;
+        await withDriveStateLock(async () => {
+          if (!await replaceLedgerState(replacement, checkpoint, "Before import", "Imported backup")) return;
           queueDriveSync("Imported backup");
           showToast("Backup imported.");
         });
@@ -6081,8 +6322,8 @@
       const checkpoint = captureLedgerCheckpoint();
       const label = formatDateTime(selected.timestamp);
       if (!window.confirm(`Restore "${selected.reason || "Saved"}" from ${label} and replace the local ledger?`)) return;
-      await withDriveStateLock(() => {
-        if (!replaceLedgerState(replacement, checkpoint, "Before local restore", "Restored local backup")) return;
+      await withDriveStateLock(async () => {
+        if (!await replaceLedgerState(replacement, checkpoint, "Before local restore", "Restored local backup")) return;
         queueDriveSync("Restored local backup");
         showToast("Selected local backup restored.");
       });
@@ -6094,7 +6335,7 @@
 
   function loadLocalBackups() {
     try {
-      const parsed = JSON.parse(localStorage.getItem(BACKUP_KEY) || "[]");
+      const parsed = JSON.parse(ledgerValue(BACKUP_KEY) || "[]");
       return Array.isArray(parsed) ? parsed.filter((item) => item?.data) : [];
     } catch (error) {
       console.warn("Unable to load Rent Ledger backup history.", error);
@@ -6102,30 +6343,22 @@
     }
   }
 
-  function recordLocalBackup(reason, snapshot) {
-    try {
-      const backups = loadLocalBackups();
-      const data = normalizeState(snapshot);
-      const latestData = backups[0]?.data ? JSON.stringify(normalizeState(backups[0].data)) : "";
-      const currentData = JSON.stringify(data);
-      if (latestData === currentData && backups[0]?.reason === reason) return true;
-      backups.unshift({
-        id: cryptoId(),
-        timestamp: new Date().toISOString(),
-        reason,
-        data,
-      });
-      localStorage.setItem(BACKUP_KEY, JSON.stringify(backups.slice(0, MAX_LOCAL_BACKUPS)));
-      return true;
-    } catch (error) {
-      console.warn("Unable to write Rent Ledger backup history.", error);
-      return false;
-    }
+  function recordLocalBackup(backups, reason, snapshot) {
+    const data = normalizeState(snapshot);
+    const latestData = backups[0]?.data ? JSON.stringify(normalizeState(backups[0].data)) : "";
+    if (latestData === JSON.stringify(data) && backups[0]?.reason === reason) return;
+    backups.unshift({
+      id: cryptoId(),
+      timestamp: new Date().toISOString(),
+      reason,
+      data,
+    });
   }
 
   function renderBackupStatus() {
     if (!els.backupCount || !els.backupLatest) return;
     const backups = loadLocalBackups();
+    els.exportEarlierRecords.hidden = earlierBrowserRecords().length === 0;
     els.backupCount.textContent = `${backups.length} local backup${backups.length === 1 ? "" : "s"}`;
     els.backupLatest.textContent = backups[0]
       ? `${backups[0].reason || "Saved"} - ${formatDateTime(backups[0].timestamp)}`
@@ -6462,8 +6695,10 @@
     return escapeHtml(value).replace(/`/g, "&#096;");
   }
 
-  if (window.__RENT_LEDGER_ENABLE_TEST_HOOKS__) {
+  if (window.__RENT_LEDGER_ENABLE_TEST_HOOKS__ === true &&
+    ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)) {
     window.__rentLedgerTest = {
+      readLedgerValue: (key) => state ? ledgerValue(key) : null,
       buildGmailRawMessage,
       buildInvoiceEmail,
       createInvoicePdfBlob,

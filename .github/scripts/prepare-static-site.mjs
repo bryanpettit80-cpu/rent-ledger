@@ -10,6 +10,7 @@ const runtimeFiles = [
   "privacy.html",
   "terms.html",
   "styles.css",
+  "ledger-storage.js",
   "app.js",
   "manifest.webmanifest",
   "sw.js",

@@ -39,6 +39,7 @@ The script recreates `_site/` from an explicit allowlist:
 - `privacy.html`
 - `terms.html`
 - `styles.css`
+- `ledger-storage.js`
 - `app.js`
 - `manifest.webmanifest`
 - `sw.js`
@@ -136,15 +137,15 @@ Use a sample invoice and an address you own:
 
 ## Move Existing Data From GitHub Pages
 
-Browser local storage is scoped to an origin. Changing from
+Browser storage is scoped to an origin. Changing from
 `https://bryanpettit80-cpu.github.io/rent-ledger/` to a `pages.dev` hostname starts with empty local data.
 
 1. At the old origin, open **Settings > JSON Backup** and select **Export JSON**.
 2. Confirm the downloaded `.json` file exists, is not empty, and has the current date. Keep a second copy in a separate
    safe location before continuing.
 3. Stop entering or editing data at the old origin, but keep its browser profile and site data intact as rollback.
-4. At the Cloudflare production origin, open **Settings > JSON Backup**, select **Import JSON**, choose the verified file,
-   and confirm the full-state replacement.
+4. At the Cloudflare production origin, set a ledger passphrase. Open **Settings > JSON Backup**, select **Import JSON**,
+   choose the verified file, and confirm the full-state replacement.
 5. Verify landlord settings, tenants, saved invoices, balances, payments, closed periods, period locks, and local audit
    history before making any new entry.
 6. Reload the Cloudflare origin and repeat the verification to prove the imported state persisted locally.
@@ -159,8 +160,8 @@ Browser local storage is scoped to an origin. Changing from
 ## Static-App Boundaries
 
 - The app has no backend database, server-side user accounts, scheduled sends, or multi-user access control.
-- Local data can be read by any script served from the same origin; keep the production origin dedicated to trusted Rent
-  Ledger code.
+- Local ledger data is encrypted while stored in the browser. Keep the production origin dedicated to trusted Rent Ledger
+  code because scripts on that origin can access an unlocked app.
 - Google access tokens are short-lived and kept in page memory. Closing or reloading the page can require reconnection.
 - Email sends are explicit and reviewed. There is no bulk send, automatic reminder, open tracking, delivery tracking, or
   automatic retry.

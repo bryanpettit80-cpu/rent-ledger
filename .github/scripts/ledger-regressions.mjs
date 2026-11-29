@@ -1,8 +1,9 @@
+import { evaluateLedger, openTestPage, reloadTestPage } from "./vault-test-helpers.mjs";
 import assert from "node:assert/strict";
 
 const ledgerKey = "rent-ledger:v1";
 const selectView = (page, view) => page.locator('nav [data-view="' + view + '"]').click();
-const readLedger = (page) => page.evaluate((key) => JSON.parse(localStorage.getItem(key)), ledgerKey);
+const readLedger = (page) => evaluateLedger(page, async (key) => JSON.parse(window.testLedgerStorage.getItem(key)), ledgerKey);
 const paymentButton = (page, id) => page.locator('#invoiceHistory [data-toggle-paid-invoice="' + id + '"]');
 
 async function openLedger(browser, baseUrl, appVersion, fixture, settings, viewport) {
@@ -32,12 +33,12 @@ async function openLedger(browser, baseUrl, appVersion, fixture, settings, viewp
     };
   }, { version: appVersion, driveEnabled: Boolean(settings) });
   const page = await context.newPage();
-  await page.goto(baseUrl);
-  await page.evaluate(({ key, fixture, settings }) => {
-    localStorage.setItem(key, JSON.stringify(fixture));
-    if (settings) localStorage.setItem("rent-ledger:settings:v1", JSON.stringify(settings));
+  await openTestPage(page, baseUrl);
+  await evaluateLedger(page, async ({ key, fixture, settings }) => {
+    await window.testLedgerStorage.setItem(key, JSON.stringify(fixture));
+    if (settings) await window.testLedgerStorage.setItem("rent-ledger:settings:v1", JSON.stringify(settings));
   }, { key: ledgerKey, fixture, settings });
-  await page.reload();
+  await reloadTestPage(page);
   return { context, page };
 }
 
@@ -84,7 +85,7 @@ async function testBillingAndInterface({ browser, baseUrl, appVersion, fixture }
 
     const [harborTenant, mapleTenant] = fixture.tenants;
     await page.locator('[data-edit-tenant="' + mapleTenant.id + '"]').click();
-    assert.equal(await page.evaluate(() => document.activeElement?.id), "tenantName");
+    assert.equal(await evaluateLedger(page, async () => document.activeElement?.id), "tenantName");
     await page.locator("#tenantProperty").selectOption(maple.id);
     await page.getByRole("button", { name: "Save tenant", exact: true }).click();
 
@@ -108,14 +109,14 @@ async function testBillingAndInterface({ browser, baseUrl, appVersion, fixture }
     assert(harborPreview.includes(harborTenant.name) && !harborPreview.includes(mapleTenant.name));
     assert(harborPreview.includes("No charge"));
     await page.locator("#createAllUtilityInvoices").click();
-    assert.equal(await page.locator("#createAllUtilityInvoices").isDisabled(), true);
+    await page.waitForFunction(() => document.getElementById("createAllUtilityInvoices")?.disabled);
     await assertPrintScope(page, harborTenant);
 
     await page.locator("#utilityProperty").selectOption(maple.id);
     assert.equal(await page.locator("#cycleUtilityElectric").inputValue(), "240");
     assert(!(await page.locator("#utilityAllocationList").textContent()).includes(harborTenant.name));
     await page.locator("#createAllUtilityInvoices").click();
-    assert.equal(await page.locator("#createAllUtilityInvoices").isDisabled(), true);
+    await page.waitForFunction(() => document.getElementById("createAllUtilityInvoices")?.disabled);
     let ledger = await readLedger(page);
     assert(ledger.tenants.every((tenant) => tenant.active));
     assert.deepEqual(ledger.invoices.map((invoice) => [invoice.tenantId, invoice.propertyName, invoice.lineItems[0].amount]), [
@@ -123,7 +124,7 @@ async function testBillingAndInterface({ browser, baseUrl, appVersion, fixture }
       [mapleTenant.id, "Maple House", 120],
     ]);
 
-    await page.reload();
+    await reloadTestPage(page);
     await page.locator("#utilityProperty").selectOption(maple.id);
     assert.equal(await page.locator("#cycleUtilityElectric").inputValue(), "240");
     await selectView(page, "tenants");
@@ -131,7 +132,7 @@ async function testBillingAndInterface({ browser, baseUrl, appVersion, fixture }
     await page.locator("#tenantProperty").selectOption(maple.id);
     await page.getByRole("button", { name: "Save tenant", exact: true }).click();
     await selectView(page, "utility");
-    assert.equal(await page.locator("#createAllUtilityInvoices").isDisabled(), true);
+    await page.waitForFunction(() => document.getElementById("createAllUtilityInvoices")?.disabled);
     assert.equal((await readLedger(page)).invoices[0].propertyName, "Harbor House");
 
     await selectView(page, "security");
@@ -154,9 +155,9 @@ async function testBillingAndInterface({ browser, baseUrl, appVersion, fixture }
     await selectView(page, "invoices");
     await paymentButton(page, rent.id).click();
     await page.keyboard.press("Shift+Tab");
-    assert.equal(await page.evaluate(() => document.activeElement?.id), "paymentCancel");
+    assert.equal(await evaluateLedger(page, async () => document.activeElement?.id), "paymentCancel");
     await page.keyboard.press("Tab");
-    assert.equal(await page.evaluate(() => document.activeElement?.id), "paymentFull");
+    assert.equal(await evaluateLedger(page, async () => document.activeElement?.id), "paymentFull");
     await page.keyboard.press("Escape");
     assert.equal(await page.locator("#paymentDialog").isVisible(), false);
     assert.equal(await paymentButton(page, rent.id).evaluate((button) => button === document.activeElement), true);
@@ -164,7 +165,7 @@ async function testBillingAndInterface({ browser, baseUrl, appVersion, fixture }
     await paymentButton(page, rent.id).click();
     await page.locator("#paymentFull").click();
     const card = page.locator(".invoice-card").filter({ hasText: rent.invoiceNumber });
-    assert.equal(await card.getByRole("button", { name: "Receipt" }).count(), 1);
+    await card.getByRole("button", { name: "Receipt", exact: true }).waitFor({ state: "visible" });
     await card.getByRole("button", { name: "Open", exact: true }).click();
     await page.locator("#advancedCharges summary").click();
     await page.locator('[data-line-amount="0"]').fill(String(harborTenant.rent + 40));
@@ -177,7 +178,7 @@ async function testBillingAndInterface({ browser, baseUrl, appVersion, fixture }
     const note = "Keep this draft when navigation is canceled";
     await page.locator("#invoiceNotes").fill(note);
     const unloadPrompt = page.waitForEvent("dialog", (dialog) => dialog.type() === "beforeunload");
-    await page.evaluate(() => { window.location.reload(); });
+    await evaluateLedger(page, async () => { window.location.reload(); });
     await unloadPrompt;
     assert.equal(await page.locator("#invoiceNotes").inputValue(), note);
     dismiss = "Discard them and continue";
@@ -191,7 +192,7 @@ async function testBillingAndInterface({ browser, baseUrl, appVersion, fixture }
     await page.locator("#invoicePeriodFilter").selectOption({ label: rent.billingPeriod });
     assert.equal(await page.locator("#invoiceHistory .invoice-card").count(), 1);
     assert.match(await page.locator("#invoiceHistory").textContent(), /\$40\.00/);
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+    assert.equal(await evaluateLedger(page, async () => document.documentElement.scrollWidth), 320);
   } finally {
     await context.close();
   }
@@ -262,14 +263,14 @@ async function testBackupAndDrive({ browser, baseUrl, appVersion, fixture }) {
     await page.locator("#importBackup").setInputFiles(file("older-backup.json", initial));
     await page.waitForFunction(() => document.getElementById("toast")?.textContent === "Backup imported.");
     assert.equal((await readLedger(page)).invoices[0].status, "open");
-    const beforeImport = await page.evaluate(() => JSON.parse(localStorage.getItem("rent-ledger:backups:v1"))
+    const beforeImport = await evaluateLedger(page, async () => JSON.parse(window.testLedgerStorage.getItem("rent-ledger:backups:v1"))
       .find((backup) => backup.reason === "Before import"));
     assert.equal(beforeImport.data.invoices[0].status, "paid");
     await page.locator("#backupSnapshot").selectOption(beforeImport.id);
     await page.locator("#restoreLatestBackup").click();
     await page.waitForFunction(() => document.getElementById("toast")?.textContent === "Selected local backup restored.");
     assert.equal((await readLedger(page)).invoices[0].payments[0].amount, 100);
-    await page.reload();
+    await reloadTestPage(page);
     assert.equal((await readLedger(page)).invoices[0].status, "paid");
   } finally {
     finishDownload();

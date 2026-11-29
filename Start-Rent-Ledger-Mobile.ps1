@@ -9,7 +9,7 @@ $StateDir = Join-Path $env:LOCALAPPDATA "RentLedger"
 $StatePath = Join-Path $StateDir "server.json"
 $PublishRoot = Join-Path $StateDir "mobile-public"
 $FirewallRuleName = "Rent Ledger Mobile 4173-4199"
-$RuntimeFiles = @("index.html", "privacy.html", "terms.html", "styles.css", "app.js", "manifest.webmanifest", "sw.js")
+$RuntimeFiles = @("index.html", "privacy.html", "terms.html", "styles.css", "ledger-storage.js", "app.js", "manifest.webmanifest", "sw.js")
 $RuntimeDirectories = @("assets")
 New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
 
@@ -215,8 +215,8 @@ if ($existingPort) {
     Start-Process $desktopUrl
     Write-Host "Rent Ledger mobile server is already running."
     Write-Host "Desktop URL: $desktopUrl"
-    Write-Host "Phone URL:   $phoneUrl"
-    Write-Host "The phone URL has been copied to the clipboard."
+    Write-Host "Earlier ledger export on phone: $phoneUrl"
+    Write-Host "The recovery URL has been copied to the clipboard. Use the HTTPS deployment for phone billing."
     return
 }
 
@@ -261,8 +261,8 @@ Start-Process $desktopUrl
 
 Write-Host "Rent Ledger mobile server is running."
 Write-Host "Desktop URL: $desktopUrl"
-Write-Host "Phone URL:   $phoneUrl"
+Write-Host "Earlier ledger export on phone: $phoneUrl"
 Write-Host "Wi-Fi/LAN:   $($lanAddress.InterfaceAlias) $($lanAddress.IPAddress)"
 Write-Host $firewallStatus
-Write-Host "The phone URL has been copied to the clipboard."
+Write-Host "The recovery URL has been copied to the clipboard. Use the HTTPS deployment for phone billing."
 Write-Host "Use Stop-Rent-Ledger.cmd when you want to stop the local server."

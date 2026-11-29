@@ -43,19 +43,23 @@ Use this when you are done with the local server:
 Stop-Rent-Ledger.cmd
 ```
 
-## Run On A Phone Locally
+## Protect Your Browser Ledger
 
-To use the app from a phone on the same Wi-Fi network:
+Open Rent Ledger at desktop localhost or on a dedicated HTTPS deployment. Close older Rent Ledger tabs before the first
+upgrade. Set a ledger passphrase the first time you open it on each browser and origin. The app encrypts and verifies
+earlier browser records before removing their unencrypted copies. If an earlier tab saved a separate copy or the
+previous ledger cannot be read, use **Settings > JSON Backup > Export earlier stored records** to keep the original
+records. The local recovery picker remains available for earlier snapshots that can be opened.
 
-```text
-Start-Rent-Ledger-Mobile.cmd
-```
+Enter the passphrase when reopening the app. Use **Settings > Lock ledger** when you finish. Keep the passphrase and a
+verified exported JSON backup somewhere safe. Rent Ledger cannot recover a forgotten passphrase.
 
-The launcher starts the app on the local network, opens it on the desktop, prints a phone URL, and copies that URL to the clipboard. It serves a temporary public copy containing only the runtime app files, not the repository folder.
+## Use Rent Ledger On A Phone
 
-If the phone cannot connect, run `Start-Rent-Ledger-Mobile.cmd` as Administrator once so it can add the Private-network firewall rule. Guest Wi-Fi, VPNs, cellular data, and router client isolation can still block phone-to-PC access.
-
-The plain HTTP phone URL is intended for basic same-Wi-Fi use. Some browsers do not expose Web Locks outside HTTPS or desktop `localhost`; in that case Rent Ledger blocks Google Drive state changes, full JSON imports, and local backup restores instead of running those cross-tab-sensitive operations without a lock. Use a dedicated HTTPS deployment for those guarded operations on a phone.
+Use a dedicated HTTPS deployment on phones. The plain HTTP phone URL from `Start-Rent-Ledger-Mobile.cmd` can export
+an earlier ledger from that same browser using **Export earlier ledger JSON**. Import that file using **Settings > JSON Backup**
+after setting up the ledger at the HTTPS address. **Export earlier stored records** also preserves that browser's
+previous recovery snapshots and audit history in a separate download.
 
 ## Invoice Workflow
 
@@ -105,9 +109,9 @@ in their profile. Existing tenants start in Default property after the update. K
 deposit billing.
 
 In **Utilities**, choose a property, enter that property's bills and total allocation units, then review the tenant shares
-before creating invoices. Bill inputs stay with the selected property and utility period in this browser tab, including
-after a reload. An issued invoice stores the property name and calculation for its billing period. A tenant moved to a
-different property during the same period still counts as already billed.
+before creating invoices. Bill inputs are saved in encrypted browser storage for each property and utility period.
+An issued invoice stores the property name and calculation for its billing period. A tenant moved to a different
+property during the same period still counts as already billed.
 
 ### Security Deposit Invoice
 
@@ -332,7 +336,9 @@ Gmail confirms success. If the audit write fails, the review still shows that Gm
 This app is local-first. Tenant and invoice data stays in the browser unless you connect Google Drive, send an email
 through Gmail, or print/save/export data.
 
-The operations dashboard, closed periods, CSV exports, and local audit trail also run in the browser and stay in the same local state file.
+The saved ledger, local recovery snapshots, and audit history are encrypted in browser storage. The passphrase stays
+in memory while the app derives its key, and the key stays in memory while the app is open. JSON exports, printed invoices,
+and optional Google Drive uploads contain readable ledger data. Store exported files somewhere private.
 
 The current static architecture does not include:
 
@@ -362,6 +368,7 @@ The app is a static site. The core files are:
 ```text
 index.html
 styles.css
+ledger-storage.js
 app.js
 manifest.webmanifest
 sw.js
@@ -417,16 +424,11 @@ Open the `Rent` tab from the top navigation.
 
 If the type is correct but the layout is stale, close and reopen the app.
 
-### My phone cannot open the local URL
+### My phone says encrypted storage needs HTTPS
 
-For access anywhere, host Rent Ledger over HTTPS on a dedicated origin as described in `DEPLOYMENT.md`. Avoid entering production data on a shared `https://<user>.github.io/...` project URL because other pages on that origin can access the same browser `localStorage`.
-
-For local phone access, make sure:
-
-- Phone and computer are on the same Wi-Fi.
-- VPN is off.
-- Guest Wi-Fi is not isolating devices.
-- The Windows Private-network firewall rule exists.
+Use the dedicated HTTPS deployment described in `DEPLOYMENT.md`. On a plain HTTP phone address with an earlier
+ledger, use **Export earlier ledger JSON**, then import it on the HTTPS deployment. Use a dedicated trusted origin
+for tenant data because code on that origin can access an unlocked ledger.
 
 ### My data is missing on another device
 
