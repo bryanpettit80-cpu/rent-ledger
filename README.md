@@ -403,8 +403,8 @@ GitHub CI also installs Playwright and runs `.github/scripts/smoke-test.mjs`, in
 The app uses a service worker for offline support. An update waits for open Rent Ledger tabs to close. Save your work,
 close the app's tabs, and reopen it to use the update.
 
-An invoice draft can resume after a reload in the same tab. The app asks before a workflow change or another invoice
-replaces an edited draft.
+The app asks before a workflow change or another invoice replaces an edited draft. Browsers that support leaving-page
+prompts also warn before reloading or closing a tab with an edited invoice.
 
 ## Troubleshooting
 

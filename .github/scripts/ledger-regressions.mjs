@@ -62,7 +62,9 @@ async function testBillingAndInterface({ browser, baseUrl, appVersion, fixture }
   const dialogs = [];
   page.on("dialog", (dialog) => {
     dialogs.push(dialog.message());
-    return dismiss && dialog.message().includes(dismiss) ? dialog.dismiss() : dialog.accept();
+    return dialog.type() === "beforeunload" || (dismiss && dialog.message().includes(dismiss))
+      ? dialog.dismiss()
+      : dialog.accept();
   });
   try {
     const nextAction = await page.locator("#overviewNextAction").boundingBox();
@@ -172,12 +174,15 @@ async function testBillingAndInterface({ browser, baseUrl, appVersion, fixture }
     assert.equal(updatedRent.payments[0].amount, harborTenant.rent);
     assert.equal(updatedRent.status, "partial");
 
-    await page.locator("#invoiceNotes").fill("Resume this draft after reload");
-    await page.reload();
-    assert.equal(await page.locator("#invoiceNotes").inputValue(), "Resume this draft after reload");
+    const note = "Keep this draft when navigation is canceled";
+    await page.locator("#invoiceNotes").fill(note);
+    const unloadPrompt = page.waitForEvent("dialog", (dialog) => dialog.type() === "beforeunload");
+    await page.evaluate(() => { window.location.reload(); });
+    await unloadPrompt;
+    assert.equal(await page.locator("#invoiceNotes").inputValue(), note);
     dismiss = "Discard them and continue";
     await selectView(page, "utility");
-    assert.equal(await page.locator("#invoiceNotes").inputValue(), "Resume this draft after reload");
+    assert.equal(await page.locator("#invoiceNotes").inputValue(), note);
     dismiss = "";
 
     await selectView(page, "invoices");

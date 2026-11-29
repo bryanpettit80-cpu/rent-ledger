@@ -382,7 +382,8 @@ assert(
     writeLocalStateSource.includes("reloadAfterExternalStateReplacement()") &&
     writeLocalStateSource.includes("ledgerDataChanged()") &&
     writeLocalStateSource.includes("publishStateReplacement(reason)") &&
-    writeLocalStateSource.indexOf("localStorage.setItem(STORAGE_KEY, savedValue)") <
+    writeLocalStateSource.includes("storeLedgerValue(JSON.stringify(state))") &&
+    writeLocalStateSource.indexOf("storeLedgerValue(JSON.stringify(state))") <
       writeLocalStateSource.indexOf("publishStateReplacement(reason)"),
   "Ordinary writes must merge audit history, and full replacement markers must publish after the authoritative state."
 );

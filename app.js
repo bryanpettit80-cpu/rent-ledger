@@ -9,9 +9,8 @@
   const INVALID_BACKUP_MESSAGE = "Choose a complete Rent Ledger JSON backup. Your ledger was kept.";
   const MAX_LOCAL_BACKUPS = 25;
   const MAX_AUDIT_EVENTS = 250;
-  const APP_VERSION = "rent-ledger-v42";
+  const APP_VERSION = "rent-ledger-v43";
   const APP_COMMIT_DATE = "November 29, 2026";
-  const INVOICE_DRAFT_KEY = "rent-ledger:invoice-draft:v1";
   const APP_SETTINGS_KEY = "rent-ledger:settings:v1";
   const SPLASH_SEEN_KEY = `rent-ledger:splash-seen:${APP_VERSION}`;
   const DEFAULT_GOOGLE_CLIENT_ID =
@@ -109,7 +108,6 @@
   function init() {
     bindElements();
     bindEvents();
-    restoreInvoiceDraft();
     fillLandlordForm();
     fillDriveSettingsForm();
     fillEmailSettingsForm();
@@ -569,11 +567,7 @@
 
   function setInitialView() {
     const requestedView = normalizeViewName(window.location.hash.replace("#", ""));
-    const resumeWorkflow = draftIsDirty && invoiceWorkflowFromView(requestedView) && requestedView !== currentWorkflow;
-    setView(resumeWorkflow ? currentWorkflow : requestedView, {
-      replaceHash: Boolean(resumeWorkflow),
-      preserveDraft: true,
-    });
+    setView(requestedView, { replaceHash: false, preserveDraft: true });
   }
 
   function setView(viewName, options = {}) {
@@ -3130,8 +3124,6 @@
         latest.auditEvents = mergeAuditEvents(latest.auditEvents, entries);
         state.auditEvents = mergeAuditEvents(state.auditEvents, latest.auditEvents);
         stateWriteRevision += 1;
-        recordLocalBackup(event.message, latest);
-        renderBackupStatus();
         renderAuditTrail();
         if (sameLedger) queueDriveSync(event.message);
         return true;
@@ -3430,7 +3422,6 @@
     draft.payments = normalizeInvoicePayments(invoice.payments);
     draft.status = invoice.status;
     clearInvoiceDriveMetadata(draft);
-    rememberInvoiceDraft();
   }
 
   function paymentDialogCopy(invoice) {
@@ -4158,9 +4149,11 @@
 
   function markDirty() {
     draftEditRevision += 1;
-    draftIsDirty = true;
+    if (!draftIsDirty) {
+      draftIsDirty = true;
+      window.addEventListener("beforeunload", warnBeforeClosingDraft);
+    }
     if (selectedInvoiceId) clearInvoiceDriveMetadata(draft);
-    rememberInvoiceDraft();
     els.saveState.textContent = invoiceStatusLabel();
     els.invoiceStatus.textContent = invoiceStatusLabel();
   }
@@ -4169,50 +4162,14 @@
     return !draftIsDirty || window.confirm("This invoice has unsaved changes. Discard them and continue?");
   }
 
-  function rememberInvoiceDraft() {
-    try {
-      const saved = state.invoices.find((invoice) => invoice.id === selectedInvoiceId);
-      sessionStorage.setItem(INVOICE_DRAFT_KEY, JSON.stringify({
-        selectedInvoiceId,
-        invoice: getDraftSnapshot(),
-        savedFingerprint: invoiceReviewFingerprint(saved, getTenant(saved?.tenantId), state.landlord),
-        replacementToken: observedStateReplacementToken,
-      }));
-    } catch (error) {
-      console.warn("Unable to keep the invoice draft after reload.", error);
-    }
-  }
-
-  function restoreInvoiceDraft() {
-    try {
-      const remembered = JSON.parse(sessionStorage.getItem(INVOICE_DRAFT_KEY) || "null");
-      if (!remembered?.invoice || remembered.replacementToken !== observedStateReplacementToken) return;
-      const saved = state.invoices.find((invoice) => invoice.id === remembered.selectedInvoiceId);
-      if (remembered.selectedInvoiceId &&
-        (!saved || invoiceReviewFingerprint(saved, getTenant(saved.tenantId), state.landlord) !== remembered.savedFingerprint)) return;
-      if (!getTenant(remembered.invoice.tenantId)) return;
-
-      selectedInvoiceId = remembered.selectedInvoiceId || "";
-      selectedTenantId = remembered.invoice.tenantId;
-      draft = normalizeInvoice(remembered.invoice);
-      currentWorkflow = workflowFromInvoiceType(draft.invoiceType);
-      if (currentWorkflow === "utility") {
-        utilityPropertyId = draft.propertyId || propertyForTenant(getTenant(draft.tenantId)).id;
-      }
-      draftIsDirty = true;
-      draftEditRevision += 1;
-    } catch (error) {
-      console.warn("Unable to restore the invoice draft.", error);
-    }
+  function warnBeforeClosingDraft(event) {
+    event.preventDefault();
+    event.returnValue = true;
   }
 
   function clearInvoiceDraft() {
     draftIsDirty = false;
-    try {
-      sessionStorage.removeItem(INVOICE_DRAFT_KEY);
-    } catch (error) {
-      console.warn("Unable to clear the invoice draft.", error);
-    }
+    window.removeEventListener("beforeunload", warnBeforeClosingDraft);
   }
 
   function setSavedStateLabel(driveSaved) {
@@ -4511,9 +4468,7 @@
         : refreshCanonicalClosedPeriods();
       if (!options.stateReplacement) mergeLatestAuditEvents();
       if (options.audit !== false) recordAuditEvent(reason);
-      const savedValue = JSON.stringify(state);
-      localStorage.setItem(STORAGE_KEY, savedValue);
-      observedLedgerValue = savedValue;
+      storeLedgerValue(JSON.stringify(state));
     } catch (error) {
       if (options.stateReplacement) throw error;
       if (options.persistClosedPeriods) restoreStorageValue(CLOSED_PERIODS_KEY, previousPeriods);
@@ -4529,6 +4484,12 @@
     renderAuditTrail();
     renderPeriodLocks();
     return true;
+  }
+
+  function storeLedgerValue(value) {
+    if (value === null) localStorage.removeItem(STORAGE_KEY);
+    else localStorage.setItem(STORAGE_KEY, value);
+    observedLedgerValue = value;
   }
 
   function readLocalEmailAudit(token = readStateReplacementToken()) {
@@ -5886,8 +5847,8 @@
       }
     } catch (error) {
       state = previousState;
+      if (localStorage.getItem(STORAGE_KEY) !== checkpoint.data) storeLedgerValue(checkpoint.data);
       observedLedgerValue = previousLedgerValue;
-      restoreStorageValue(STORAGE_KEY, checkpoint.data);
       restoreStorageValue(CLOSED_PERIODS_KEY, checkpoint.periods);
       restoreStorageValue(STATE_REPLACEMENT_KEY, checkpoint.token || null);
       throw error;
