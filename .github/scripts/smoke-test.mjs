@@ -1121,6 +1121,7 @@ try {
     sessionStorage.setItem(`rent-ledger:refreshed:${version}`, "1");
   }, appVersion);
   await page.route("**/sw.js", (route) => route.abort());
+  await page.route("https://accounts.google.com/gsi/client", (route) => route.abort());
   await openTestPage(page, baseUrl, { waitUntil: "networkidle" });
 
   await evaluateLedger(page, async () => {
@@ -2639,8 +2640,7 @@ try {
     },
     { rentPeriod: expectedRentPeriod, utilityPeriod: expectedUtilityPeriod }
   );
-  await reloadTestPage(page, { waitUntil: "networkidle" });
-  await evaluateLedger(page, async () => {
+  await page.addInitScript(() => {
     window.google = {
       accounts: {
         oauth2: {
@@ -2656,6 +2656,7 @@ try {
       },
     };
   });
+  await reloadTestPage(page, { waitUntil: "networkidle" });
   await page.click('[data-view="rent"]');
   const dialogsBeforeLockedCancel = dialogMessages.length;
   nextDialogAction = "dismiss";
@@ -2742,26 +2743,11 @@ try {
     const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return state.invoices.find((invoice) => invoice.id === "locked-target-edit")?.billingPeriod === targetPeriod;
   }, expectedRentPeriod);
+  await page.locator("#toast").filter({ hasText: /^Invoice saved locally\. Drive save skipped\.$/ }).waitFor();
 
   await page.click('[data-view="settings"]');
 
   const testClientId = "123456789012-testclient.apps.googleusercontent.com";
-  await evaluateLedger(page, async () => {
-    window.google = {
-      accounts: {
-        oauth2: {
-          initTokenClient() {
-            return {
-              callback: () => {},
-              requestAccessToken() {
-                this.callback({ error: "test_error" });
-              },
-            };
-          },
-        },
-      },
-    };
-  });
   await page.locator("#googleClientId").evaluate((input) => {
     input.closest("details").open = true;
   });
