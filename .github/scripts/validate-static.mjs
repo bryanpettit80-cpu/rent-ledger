@@ -146,6 +146,7 @@ for (const id of [
   "importBackup",
   "backupCount",
   "backupLatest",
+  "backupSnapshot",
   "restoreLatestBackup",
 ]) {
   assert(files.html.includes(`id="${id}"`), `JSON backup controls must include #${id}.`);
@@ -295,6 +296,10 @@ assert(!files.app.includes("function invoiceMailtoHref"), "Invoice email actions
 assert(files.app.includes("closedPeriods: normalizeClosedPeriods"), "State normalization must retain closed periods.");
 assert(files.app.includes("auditEvents: normalizeAuditEvents"), "State normalization must retain audit events.");
 assert(files.serviceWorker.includes("async function networkFirst"), "sw.js should keep network-first HTML/CSS/JS handling.");
+assert(
+  !files.serviceWorker.includes("skipWaiting(") && !files.serviceWorker.includes("client.navigate("),
+  "Service worker updates must wait for existing tabs without navigating open forms."
+);
 assert(files.serviceWorker.includes('fetch(request, { cache: "no-store" })'), "sw.js network-first requests should bypass stale HTTP cache.");
 assert(
   files.app.includes("markInvoiceDriveSaved(artifact.id, artifact.file, { write: false, updateDraft: false })") &&
@@ -337,22 +342,20 @@ assert(
     files.app.includes(": refreshCanonicalClosedPeriods();"),
   "Ordinary state writes must merge canonical locks while explicit replacements may persist their lock snapshot."
 );
+const replaceLedgerSource = extractFunction(files.app, "replaceLedgerState");
 assert(
-  files.app.includes('saveState("Loaded from Google Drive", { persistClosedPeriods: true, stateReplacement: true })') &&
-    files.app.includes('saveState("Imported backup", { persistClosedPeriods: true, stateReplacement: true })') &&
-    files.app.includes('saveState("Restored local backup", { persistClosedPeriods: true, stateReplacement: true })'),
-  "Drive load, full import, and local restore must replace locks and publish a state-replacement marker."
+  replaceLedgerSource.includes("ledgerMatchesCheckpoint(checkpoint)") &&
+    replaceLedgerSource.includes("writeLocalState(reason, { persistClosedPeriods: true, stateReplacement: true })"),
+  "State replacements must guard the approved snapshot, replace locks, and publish a replacement marker."
 );
 const saveStateSource = files.app.slice(
   files.app.indexOf("function saveState"),
   files.app.indexOf("function writeLocalState")
 );
 assert(
-  saveStateSource.includes("stateReplacementIsPending()") &&
-    saveStateSource.indexOf("stateReplacementIsPending()") < saveStateSource.indexOf("writeLocalState(reason, options)") &&
-    saveStateSource.includes("reloadAfterExternalStateReplacement()") &&
-    saveStateSource.includes("return false"),
-  "Ordinary saves must refuse a stale write after another tab fully replaces state."
+  saveStateSource.indexOf("writeLocalState(reason, options)") >= 0 &&
+    saveStateSource.indexOf("writeLocalState(reason, options)") < saveStateSource.indexOf("queueDriveSync(reason)"),
+  "Ordinary saves must commit through the guarded local write before requesting Drive sync."
 );
 assert(
   storageHandlerSource.includes("event.key === STATE_REPLACEMENT_KEY") &&
@@ -377,8 +380,9 @@ assert(
   writeLocalStateSource.includes("mergeLatestAuditEvents()") &&
     writeLocalStateSource.includes("stateReplacementIsPending()") &&
     writeLocalStateSource.includes("reloadAfterExternalStateReplacement()") &&
+    writeLocalStateSource.includes("ledgerDataChanged()") &&
     writeLocalStateSource.includes("publishStateReplacement(reason)") &&
-    writeLocalStateSource.indexOf('localStorage.setItem(STORAGE_KEY, JSON.stringify(state))') <
+    writeLocalStateSource.indexOf("localStorage.setItem(STORAGE_KEY, savedValue)") <
       writeLocalStateSource.indexOf("publishStateReplacement(reason)"),
   "Ordinary writes must merge audit history, and full replacement markers must publish after the authoritative state."
 );
@@ -450,17 +454,15 @@ assert(
 const driveImportSource = extractFunction(files.app, "importDriveStateFile");
 assert(
   driveImportSource.includes("const imported = await fetchDriveState") &&
-    driveImportSource.includes("if (!stateSaved) return false") &&
-    driveImportSource.indexOf("const imported = await fetchDriveState") <
-      driveImportSource.indexOf('saveState("Loaded from Google Drive"') &&
-    driveImportSource.indexOf('saveState("Loaded from Google Drive"') <
-      driveImportSource.indexOf("appSettings.driveStateModifiedTime") &&
-    driveImportSource.indexOf("appSettings.driveStateModifiedTime") <
-      driveImportSource.indexOf("localStorage.setItem(APP_SETTINGS_KEY"),
+    driveImportSource.includes("readFullBackup(imported)") &&
+    driveImportSource.includes("if (!replaceLedgerState(replacement, checkpoint,") &&
+    driveImportSource.indexOf("readFullBackup(imported)") < driveImportSource.indexOf("replaceLedgerState(replacement, checkpoint,") &&
+    driveImportSource.indexOf("replaceLedgerState(replacement, checkpoint,") < driveImportSource.indexOf("appSettings.driveStateModifiedTime") &&
+    driveImportSource.indexOf("appSettings.driveStateModifiedTime") < driveImportSource.indexOf("localStorage.setItem(APP_SETTINGS_KEY"),
   "Drive download metadata must be trusted only after the remote state is fetched and saved locally."
 );
 const fullImportSource = extractFunction(files.app, "importBackup");
-const localRestoreSource = extractFunction(files.app, "restoreLatestBackup");
+const localRestoreSource = extractFunction(files.app, "restoreSelectedBackup");
 assert(
   fullImportSource.includes("await withDriveStateLock") && localRestoreSource.includes("await withDriveStateLock"),
   "Full backup imports and local restores must share the Drive-state lock with artifact uploads."
@@ -499,9 +501,9 @@ assert(
 );
 const sendEmailSource = extractFunction(files.app, "sendInvoiceEmail");
 assert(
-  sendEmailSource.includes("persistEmailAudit") &&
-    sendEmailSource.indexOf("persistEmailAudit") > sendEmailSource.indexOf("fetch("),
-  "Email audit activity must be recorded only after the Gmail send request."
+  sendEmailSource.includes("emailDialogState.sentMessageId = responseBody.id") &&
+    sendEmailSource.indexOf("emailDialogState.sentMessageId = responseBody.id") < sendEmailSource.indexOf("await persistEmailAudit"),
+  "Email must be marked sent before the audit write can fail."
 );
 const invoiceHistoryClickSource = extractFunction(files.app, "handleInvoiceHistoryClick");
 assert(

@@ -1,19 +1,18 @@
-const CACHE_NAME = "rent-ledger-v41";
+const CACHE_NAME = "rent-ledger-v42";
 const APP_ASSETS = [
   "./",
   "./index.html",
   "./privacy.html",
   "./terms.html",
-  "./styles.css?v=rent-ledger-v41",
-  "./app.js?v=rent-ledger-v41",
-  "./manifest.webmanifest?v=rent-ledger-v41",
+  "./styles.css?v=rent-ledger-v42",
+  "./app.js?v=rent-ledger-v42",
+  "./manifest.webmanifest?v=rent-ledger-v42",
   "./assets/rent-ledger-icon.svg",
   "./assets/icon-192.png",
   "./assets/icon-512.png",
 ];
 
 self.addEventListener("install", (event) => {
-  self.skipWaiting();
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_ASSETS)));
 });
 
@@ -22,20 +21,13 @@ self.addEventListener("activate", (event) => {
     caches
       .keys()
       .then((keys) =>
-        Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key)))
+        Promise.all(keys
+          .filter((key) => key !== CACHE_NAME && /^rent-ledger-v\d+$/.test(key))
+          .map((key) => caches.delete(key))
+        )
       )
       .then(() => self.clients.claim())
-      .then(() => self.clients.matchAll({ type: "window", includeUncontrolled: true }))
-      .then((clients) => {
-        clients.forEach((client) => client.navigate(client.url));
-      })
   );
-});
-
-self.addEventListener("message", (event) => {
-  if (event.data?.type === "SKIP_WAITING") {
-    self.skipWaiting();
-  }
 });
 
 self.addEventListener("fetch", (event) => {

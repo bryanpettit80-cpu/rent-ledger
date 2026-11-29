@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { chromium } from "playwright";
+import { runLedgerRegressions } from "./ledger-regressions.mjs";
 
 const baseUrl = process.env.RENT_LEDGER_URL || "http://127.0.0.1:4173/";
 const appVersion = readFileSync("app.js", "utf8").match(/const APP_VERSION = "([^"]+)"/)?.[1];
@@ -220,6 +221,7 @@ async function runEmailSmokeTests() {
   const gmailRequests = [];
   const userinfoRequests = [];
   let gmailResponse = { status: 200, body: JSON.stringify({ id: "gmail-message-1", threadId: "gmail-thread-1" }) };
+  let holdGmailResponse;
 
   await emailContext.addInitScript((version) => {
     window.__RENT_LEDGER_ENABLE_TEST_HOOKS__ = true;
@@ -279,7 +281,9 @@ async function runEmailSmokeTests() {
       authorization: request.headers().authorization || "",
       payload,
     });
+    const pendingResponse = holdGmailResponse;
     await new Promise((resolve) => setTimeout(resolve, 75));
+    if (pendingResponse) await pendingResponse;
     await route.fulfill({
       status: gmailResponse.status,
       contentType: "application/json",
@@ -380,21 +384,15 @@ async function runEmailSmokeTests() {
     }
     return gmailRequests.length;
   };
-  const emailAuditCount = async (page = emailPage) =>
-    page.evaluate(() => {
-      const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
-      return (state.auditEvents || []).filter((event) => event.type === "email").length;
-    });
-  const waitForEmailAuditCount = async (expected, page = emailPage) =>
-    page.waitForFunction(
-      (count) => {
-        const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
-        return (
-          (state.auditEvents || []).filter((event) => event.type === "email").length === count
-        );
-      },
-      expected
-    );
+  const getEmailAuditCount = (expected) => {
+    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+    const standalone = JSON.parse(localStorage.getItem("rent-ledger:email-audit:v1") || "{}");
+    const events = [...(state.auditEvents || []), ...(standalone.entries || [])];
+    const total = new Set(events.filter((event) => event.type === "email").map((event) => event.id)).size;
+    return expected === undefined ? total : total === expected;
+  };
+  const emailAuditCount = (page = emailPage) => page.evaluate(getEmailAuditCount);
+  const waitForEmailAuditCount = (expected, page = emailPage) => page.waitForFunction(getEmailAuditCount, expected);
   const closeEmailDialog = async (page = emailPage) => {
     const dialogOpen = await page.locator("#emailDialog").evaluate((dialog) => !dialog.hidden).catch(() => false);
     if (dialogOpen) await page.click("#emailCancel");
@@ -491,10 +489,10 @@ async function runEmailSmokeTests() {
       `Invoices with usable context must expose an Email action, got ${JSON.stringify(invoiceActionState)}.`
     );
     assert(
-      invoiceActionState.emailActions.every((action) => action.text === "Email"),
-      `Saved invoice communication actions must say Email, got ${invoiceActionState.emailActions
-        .map((action) => action.text)
-        .join("|")}.`
+      invoiceActionState.emailActions.every((action) =>
+        action.text === (action.purpose === "payment_received" ? "Receipt" : "Email")
+      ),
+      `Saved invoice actions must label payment receipts and other email contexts, got ${JSON.stringify(invoiceActionState.emailActions)}.`
     );
     assert(invoiceActionState.legacyMessageActions === 0, "Saved invoices must not retain clipboard-backed Message actions.");
     assert(
@@ -787,6 +785,65 @@ async function runEmailSmokeTests() {
     assert(cancelPageErrors.length === 0, `Email OAuth cancellation page errors: ${cancelPageErrors.join(" | ")}.`);
     await cancelPage.close();
 
+    gmailResponse = { status: 200, body: JSON.stringify({ id: "gmail-concurrent-payment" }) };
+    const paymentPage = await emailContext.newPage();
+    let finishSend;
+    holdGmailResponse = new Promise((resolve) => { finishSend = resolve; });
+    try {
+      await paymentPage.goto(`${baseUrl.replace(/\/$/, "")}/#invoices`);
+      const auditCount = await emailAuditCount();
+      const expectedRequests = gmailRequests.length + 1;
+      await openInvoiceEmail("email-open", "new_invoice");
+      await emailPage.click("#emailSend");
+      assert(await waitForGmailCount(expectedRequests) === expectedRequests, "The Gmail request must be pending.");
+      await paymentPage.locator('#invoiceHistory [data-toggle-paid-invoice="email-partial"]').click();
+      await paymentPage.click("#paymentFull");
+      finishSend();
+      await waitForEmailAuditCount(auditCount + 1);
+      const savedPayment = await paymentPage.evaluate(() => {
+        const saved = JSON.parse(localStorage.getItem("rent-ledger:v1"));
+        return saved.invoices.find((invoice) => invoice.id === "email-partial");
+      });
+      assert(
+        savedPayment.status === "paid" && savedPayment.payments.length === 2,
+        "Logging a confirmed send must preserve a payment recorded in another tab."
+      );
+      await paymentPage.goto(`${baseUrl.replace(/\/$/, "")}/#settings`);
+      assert(
+        (await paymentPage.locator("#auditTrailList").textContent()).includes("Sent new invoice"),
+        "A confirmed send must appear in the local audit trail after reload."
+      );
+    } finally {
+      finishSend();
+      holdGmailResponse = null;
+      await paymentPage.close();
+    }
+    await closeEmailDialog();
+
+    gmailResponse = { status: 200, body: JSON.stringify({ id: "gmail-audit-storage-failure" }) };
+    await openInvoiceEmail("email-open", "new_invoice");
+    const expectedRequestsWithAuditFailure = gmailRequests.length + 1;
+    await emailPage.evaluate(() => {
+      const original = Storage.prototype.setItem;
+      window.restoreTestLedgerStorage = () => { Storage.prototype.setItem = original; };
+      Storage.prototype.setItem = function (key, value) {
+        if (key === "rent-ledger:email-audit:v1") throw new DOMException("Simulated audit storage failure", "QuotaExceededError");
+        return original.call(this, key, value);
+      };
+    });
+    try {
+      await emailPage.click("#emailSend");
+      await emailPage.waitForFunction(() => document.getElementById("emailDialogStatus")?.textContent.includes("audit entry could not be saved"));
+      const sendButton = emailPage.locator("#emailSend");
+      assert(await sendButton.isDisabled() && await sendButton.textContent() === "Sent",
+        "The sent state must survive a local audit write failure.");
+      await emailPage.evaluate(() => window.__rentLedgerTest.sendInvoiceEmail());
+      assert(gmailRequests.length === expectedRequestsWithAuditFailure, "A failed audit write must not permit another send.");
+    } finally {
+      await emailPage.evaluate(() => window.restoreTestLedgerStorage());
+    }
+    await closeEmailDialog();
+
     await emailPage.evaluate(() => {
       delete window.__RENT_LEDGER_ENABLE_TEST_HOOKS__;
       delete window.__RENT_LEDGER_EMAIL_TEST_ORIGIN__;
@@ -1040,6 +1097,7 @@ async function runWorkflowDraftRoutingSmokeTests() {
 try {
   await runEmailSmokeTests();
   await runWorkflowDraftRoutingSmokeTests();
+  await runLedgerRegressions({ browser, baseUrl, appVersion, fixture: makeSmokeState() });
   const page = await context.newPage();
   const pageErrors = [];
   page.on("pageerror", (error) => {
@@ -1302,8 +1360,8 @@ try {
   assert(overviewState.overdueText.includes("No overdue open balances"), "Overdue list should start clear.");
   assert(overviewState.communicationText.includes("No open invoice messages"), "Communication queue should start empty.");
   assert(
-    Math.abs(overviewState.settingsWidth + 2 - overviewState.navWidth) <= 1,
-    `Expected Settings to fill the bottom nav row, got ${overviewState.settingsWidth} of ${overviewState.navWidth}.`
+    Math.abs(overviewState.settingsWidth * 2 + 2 - overviewState.navWidth) <= 2,
+    `Expected Settings to span two columns on mobile, got ${overviewState.settingsWidth} of ${overviewState.navWidth}.`
   );
 
   await page.click('#billingHealthList [data-open-view="tenants"]');

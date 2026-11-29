@@ -8,10 +8,10 @@
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
     <title>Rent Ledger</title>
-    <link rel="manifest" href="manifest.webmanifest?v=rent-ledger-v41" />
+    <link rel="manifest" href="manifest.webmanifest?v=rent-ledger-v42" />
     <link rel="icon" href="assets/rent-ledger-icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="assets/icon-192.png" />
-    <link rel="stylesheet" href="styles.css?v=rent-ledger-v41" />
+    <link rel="stylesheet" href="styles.css?v=rent-ledger-v42" />
   </head>
   <body>
     <div id="app" class="app">
@@ -23,11 +23,11 @@
           <div class="splash-meta" aria-label="Build details">
             <div>
               <span>Version</span>
-              <strong id="splashVersion">rent-ledger-v41</strong>
+              <strong id="splashVersion">rent-ledger-v42</strong>
             </div>
             <div>
               <span>Commit date</span>
-              <strong id="splashCommitDate">July 30, 2026</strong>
+              <strong id="splashCommitDate">November 29, 2026</strong>
             </div>
           </div>
           <button class="primary-button" id="enterApp" type="button">Open dashboard</button>
@@ -66,6 +66,7 @@
                 </div>
                 <span class="status-pill" id="overviewCycleStatus">Open</span>
               </div>
+              <button class="primary-button overview-next-action" id="overviewNextAction" type="button" hidden></button>
               <div class="metric-grid overview-metrics">
                 <div class="metric">
                   <span>Expected rent</span>
@@ -221,11 +222,14 @@
               <div>
                 <p class="eyebrow">Utility cycle</p>
                 <h1 id="utilityBatchHeading">Utility Allocation</h1>
-                <p class="panel-copy" id="utilityBatchCopy">Enter the bills once, then create utility invoices for every billable tenant.</p>
+                <p class="panel-copy" id="utilityBatchCopy">Enter the bills for one property and review each tenant's share.</p>
               </div>
-              <button class="primary-button" id="createAllUtilityInvoices" type="button">Create all utilities</button>
             </div>
             <div class="cycle-form">
+              <label class="utility-property-field">
+                Property
+                <select id="utilityProperty"></select>
+              </label>
               <div class="grid three">
                 <label>
                   Method
@@ -259,6 +263,9 @@
               </div>
             </div>
             <div class="cycle-list" id="utilityAllocationList"></div>
+            <div class="utility-batch-action">
+              <button class="primary-button" id="createAllUtilityInvoices" type="button">Create all utilities</button>
+            </div>
           </section>
 
           <div class="workspace">
@@ -422,7 +429,27 @@
                 <h1 id="invoicesHeading">Invoices</h1>
                 <p class="panel-copy">Review saved invoices, reopen prior invoices, or mark paid invoices.</p>
               </div>
-              <button class="small-button danger" id="clearPaid" type="button">Delete paid non-deposit invoices</button>
+              <button class="small-button danger" id="clearPaid" type="button">Delete all paid non-deposit invoices</button>
+            </div>
+            <div class="invoice-filters">
+              <label>
+                Find an invoice
+                <input id="invoiceSearch" type="search" placeholder="Tenant, unit, property, or invoice number" />
+              </label>
+              <label>
+                Billing period
+                <select id="invoicePeriodFilter"><option value="">All periods</option></select>
+              </label>
+              <label>
+                Status
+                <select id="invoiceStatusFilter">
+                  <option value="">All statuses</option>
+                  <option value="open">Open</option>
+                  <option value="partial">Partially paid</option>
+                  <option value="paid">Paid</option>
+                </select>
+              </label>
+              <p class="filter-count" id="invoiceFilterCount" aria-live="polite"></p>
             </div>
             <div class="invoice-history invoices-page-list" id="invoiceHistory"></div>
           </section>
@@ -438,6 +465,20 @@
                 </div>
                 <button class="small-button" id="addTenant" type="button">Add tenant</button>
               </div>
+              <details class="tenant-section property-tools">
+                <summary>Manage properties</summary>
+                <form id="propertyForm" class="property-form">
+                  <label>
+                    Property to edit
+                    <select id="propertyEditor"></select>
+                  </label>
+                  <label>
+                    Property name
+                    <input id="propertyName" type="text" maxlength="60" autocomplete="off" required />
+                  </label>
+                  <button class="secondary-button" type="submit">Save property</button>
+                </form>
+              </details>
               <div class="tenant-section">
                 <div class="section-heading compact">
                   <h2>Active tenants</h2>
@@ -454,7 +495,7 @@
               </div>
             </section>
 
-            <section class="panel">
+            <section class="panel" id="tenantProfilePanel">
               <div class="panel-header compact">
                 <div>
                   <p class="eyebrow">Details</p>
@@ -475,6 +516,10 @@
                     <input id="tenantUnit" type="text" autocomplete="off" />
                   </label>
                 </div>
+                <label>
+                  Property
+                  <select id="tenantProperty"></select>
+                </label>
                 <label>
                   Mailing address
                   <textarea id="tenantAddress" rows="3"></textarea>
@@ -614,11 +659,18 @@
                   <button class="secondary-button" id="exportBackupSettings" type="button">Export JSON</button>
                   <button class="secondary-button" id="importBackupButton" type="button">Import JSON</button>
                   <input id="importBackup" type="file" accept=".json,application/json" hidden />
-                  <button class="secondary-button" id="restoreLatestBackup" type="button">Restore latest local backup</button>
+                </div>
+                <div class="stack">
+                  <label>
+                    Local recovery snapshot
+                    <select id="backupSnapshot">
+                      <option value="">Choose a local backup</option>
+                    </select>
+                  </label>
+                  <button class="secondary-button" id="restoreLatestBackup" type="button" disabled>Restore selected backup</button>
                 </div>
                 <p class="field-help">
-                  Import replaces this browser's data only after confirmation. Keep the exported file until the new
-                  production origin has been independently verified.
+                  Import and restore replace this browser's ledger after confirmation. Choose a snapshot from before the change you want to undo.
                 </p>
               </div>
               <div class="backup-tools drive-tools">
@@ -826,6 +878,6 @@
       </div>
     </div>
 
-    <script src="app.js?v=rent-ledger-v41" defer></script>
+    <script src="app.js?v=rent-ledger-v42" defer></script>
   </body>
 </html>

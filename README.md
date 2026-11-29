@@ -10,7 +10,7 @@ Rent Ledger is a local-first invoice app for landlords who need to create rent i
 - Starts on a current-cycle overview that shows what still needs to be billed.
 - Shows an Operations Dashboard with billing health checks, overdue balances, and next actions.
 - Creates all remaining rent invoices for the current cycle from the Rent workflow.
-- Creates all remaining utility invoices for the current cycle from one utility calculation.
+- Creates the remaining utility invoices for a selected property from that property's utility calculation.
 - Creates one security deposit invoice for each active tenant with a saved deposit amount.
 - Supports lease-based occupancy-unit allocation and older equal-split utility invoices.
 - Shows a live invoice preview before printing or saving.
@@ -94,11 +94,20 @@ Utility invoices:
 
 - Use invoice numbers like `UTL-2026-06-0001`.
 - Do not include rent.
-- Show the shared Utility Allocation inputs first.
+- Show the property selector and Utility Allocation inputs first.
 - Add the calculated utility reimbursement as a generated charge line.
-- Use `Create all utilities` to generate utility invoices for every utility-billable tenant who is still missing one for the current utility period.
+- Use `Create all utilities` to bill the selected property's eligible tenants who still need an invoice for the utility period.
 - Show the allocation math on the invoice preview.
 - Let you open an individual utility invoice afterward if you need a one-off adjustment.
+
+In **Tenants > Manage properties**, rename **Default property** or add another property. Save each tenant's **Property**
+in their profile. Existing tenants start in Default property after the update. Keep current tenants active for rent and
+deposit billing.
+
+In **Utilities**, choose a property, enter that property's bills and total allocation units, then review the tenant shares
+before creating invoices. Bill inputs stay with the selected property and utility period in this browser tab, including
+after a reload. An issued invoice stores the property name and calculation for its billing period. A tenant moved to a
+different property during the same period still counts as already billed.
 
 ### Security Deposit Invoice
 
@@ -147,6 +156,8 @@ The Overview screen includes an operations section for day-to-day review:
 - Context-aware email review supports a new invoice, a full or partial payment receipt, and a payment reminder. Every send
   requires an explicit review and **Send** action; **Copy** remains available as a fallback.
 
+Find invoices by tenant, unit, property, or invoice number. Combine the search with the billing period and payment status filters.
+
 ## Closed Periods
 
 Use `Settings` > `Closed Periods` after a billing cycle has been reviewed.
@@ -160,7 +171,7 @@ Use `Settings` > `Closed Periods` after a billing cycle has been reviewed.
 - A dedicated browser lock record synchronizes period safeguards across other open Rent Ledger tabs. Lock changes refresh only the lock and Overview displays; invoice drafts, tenant forms, and landlord settings in those tabs are left untouched.
 - A full Drive/import/restore replacement publishes a separate browser marker. Other open tabs keep their form text for review, but a later Save is refused and reloads the replacement state instead of rolling it back.
 - Drive state replacements and invoice PDF batches share one cross-tab operation lock. A batch rechecks the replacement marker around every PDF, so an older tab cannot continue an artifact upload after replacement data takes authority.
-- General tenant, invoice, and landlord data is not merged across tabs. Finish data entry in one tab at a time; this lock synchronization is not multi-user conflict resolution.
+- Finish data entry in one tab at a time. When saved records have changed in another tab, a stale tab reloads the current ledger before you retry the edit.
 
 ## CSV Exports
 
@@ -286,6 +297,8 @@ Important:
 - Clearing browser data can remove saved tenants and invoices.
 - Google Drive sync is unavailable until a valid OAuth client ID is configured and Drive is connected.
 - Use **Settings > JSON Backup** for a verified offline copy before replacing data or moving to another origin.
+- Choose a dated local recovery snapshot from before the change you want to undo, then select **Restore selected backup**.
+- If local records change while a Drive download is pending, the app keeps them and asks you to review before retrying.
 
 ## Google Email Sending
 
@@ -311,8 +324,8 @@ The three contexts are:
 
 Rent Ledger supplies the complete plain-text body and does not add the normal Gmail signature. The app requests only
 permission to send and identify the connected account; it cannot read the inbox or create Gmail aliases. Access tokens
-remain in page memory and are not included in local state, Drive sync, or backups. A local audit event is written only
-after Gmail confirms success.
+remain in page memory and are not included in local state, Drive sync, or backups. A local audit event is written after
+Gmail confirms success. If the audit write fails, the review still shows that Gmail accepted the message.
 
 ## Data And Privacy
 
@@ -387,14 +400,11 @@ GitHub CI also installs Playwright and runs `.github/scripts/smoke-test.mjs`, in
 
 ## Refreshing The App
 
-The app uses a service worker for offline support. New deployments use versioned assets and a network-first service worker so browsers pick up updates more reliably.
+The app uses a service worker for offline support. An update waits for open Rent Ledger tabs to close. Save your work,
+close the app's tabs, and reopen it to use the update.
 
-If a phone or desktop still shows an old layout:
-
-1. Close the app tab.
-2. Reopen the live URL.
-3. Wait for one automatic refresh if it happens.
-4. Confirm the splash screen shows the current version.
+An invoice draft can resume after a reload in the same tab. The app asks before a workflow change or another invoice
+replaces an edited draft.
 
 ## Troubleshooting
 

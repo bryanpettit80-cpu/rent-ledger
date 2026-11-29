@@ -3,11 +3,15 @@
   const CLOSED_PERIODS_KEY = "rent-ledger:closed-periods:v1";
   const STATE_REPLACEMENT_KEY = "rent-ledger:state-replacement:v1";
   const BACKUP_KEY = "rent-ledger:backups:v1";
+  const EMAIL_AUDIT_KEY = "rent-ledger:email-audit:v1";
+  const DEFAULT_PROPERTY = { id: "default", name: "Default property" };
+  const UTILITY_INPUTS_PREFIX = "rent-ledger:utility-inputs:";
+  const INVALID_BACKUP_MESSAGE = "Choose a complete Rent Ledger JSON backup. Your ledger was kept.";
   const MAX_LOCAL_BACKUPS = 25;
   const MAX_AUDIT_EVENTS = 250;
-  const APP_VERSION = "rent-ledger-v41";
-  const APP_COMMIT_DATE = "July 30, 2026";
-  const APP_REFRESH_KEY = `rent-ledger:refreshed:${APP_VERSION}`;
+  const APP_VERSION = "rent-ledger-v42";
+  const APP_COMMIT_DATE = "November 29, 2026";
+  const INVOICE_DRAFT_KEY = "rent-ledger:invoice-draft:v1";
   const APP_SETTINGS_KEY = "rent-ledger:settings:v1";
   const SPLASH_SEEN_KEY = `rent-ledger:splash-seen:${APP_VERSION}`;
   const DEFAULT_GOOGLE_CLIENT_ID =
@@ -40,10 +44,12 @@
       paymentInstructions:
         "Please pay by check, bank transfer, or your approved online payment method. Include the invoice number with your payment.",
     },
+    properties: [DEFAULT_PROPERTY],
     tenants: [
       {
         id: cryptoId(),
         name: "Sample Tenant",
+        propertyId: DEFAULT_PROPERTY.id,
         unit: "Unit A",
         address: "456 Tenant Avenue\nVirginia Beach, VA 23451",
         email: "tenant@example.com",
@@ -60,13 +66,17 @@
   };
 
   let state;
+  let observedLedgerValue = null;
   let observedStateReplacementToken = "";
   let externalReplacementPending = false;
   let stateWriteRevision = 0;
   let draftEditRevision = 0;
+  let draftIsDirty = false;
+  let activeViewName = "overview";
   window.addEventListener("storage", handleStorageChange);
   const initialStateSnapshot = readConsistentStateSnapshot();
   state = initialStateSnapshot.state;
+  observedLedgerValue = initialStateSnapshot.value;
   observedStateReplacementToken = initialStateSnapshot.token;
   externalReplacementPending = !initialStateSnapshot.stable;
   let appSettings = loadAppSettings();
@@ -74,9 +84,12 @@
   let selectedInvoiceId = "";
   let tenantEditorId = selectedTenantId;
   let draft = createBlankInvoice(selectedTenantId);
+  let utilityPropertyId = state.properties[0].id;
+  let utilityInputKey = "";
   let cycleUtilityCalculation = normalizeUtilityCalculation(draft.utilityCalculation);
   let currentWorkflow = workflowFromInvoiceType(draft.invoiceType);
   let paymentDialogInvoiceId = "";
+  let paymentDialogReturnFocus = null;
   let toastTimer = 0;
   let driveAccessToken = "";
   let driveTokenClient = null;
@@ -96,6 +109,7 @@
   function init() {
     bindElements();
     bindEvents();
+    restoreInvoiceDraft();
     fillLandlordForm();
     fillDriveSettingsForm();
     fillEmailSettingsForm();
@@ -137,6 +151,7 @@
       "securityDepositBatchList",
       "createAllSecurityDepositInvoices",
       "utilityBatchPanel",
+      "utilityProperty",
       "utilityBatchHeading",
       "utilityBatchCopy",
       "cycleUtilityMethod",
@@ -155,10 +170,15 @@
       "totalDue",
       "invoicePreview",
       "invoiceHistory",
+      "invoiceSearch",
+      "invoicePeriodFilter",
+      "invoiceStatusFilter",
+      "invoiceFilterCount",
       "invoiceStatus",
       "invoiceHeading",
       "overviewCycleLabel",
       "overviewCycleStatus",
+      "overviewNextAction",
       "cycleExpectedRent",
       "cycleRentInvoiced",
       "cycleUtilityInvoiced",
@@ -194,8 +214,13 @@
       "deleteTenant",
       "tenantForm",
       "tenantFormHeading",
+      "tenantProfilePanel",
       "tenantId",
       "tenantName",
+      "tenantProperty",
+      "propertyForm",
+      "propertyEditor",
+      "propertyName",
       "tenantUnit",
       "tenantAddress",
       "tenantEmail",
@@ -226,6 +251,7 @@
       "importBackup",
       "backupCount",
       "backupLatest",
+      "backupSnapshot",
       "restoreLatestBackup",
       "exportInvoiceCsv",
       "exportTenantStatementCsv",
@@ -285,6 +311,7 @@
     els.startUtilityWorkflow.addEventListener("click", () => setView("utility"));
     els.startSecurityDepositWorkflow.addEventListener("click", () => setView("security"));
     els.reviewInvoicesWorkflow.addEventListener("click", () => setView("invoices"));
+    els.overviewNextAction.addEventListener("click", () => setView(els.overviewNextAction.dataset.view));
     if (els.billingHealthList) els.billingHealthList.addEventListener("click", handleOperationsActionClick);
     if (els.billingActionList) els.billingActionList.addEventListener("click", handleOperationsActionClick);
     if (els.delinquencyList) els.delinquencyList.addEventListener("click", handleOperationsActionClick);
@@ -296,6 +323,15 @@
     els.paymentCancel.addEventListener("click", closePaymentDialog);
     els.paymentDialog.addEventListener("click", (event) => {
       if (event.target === els.paymentDialog) closePaymentDialog();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (!paymentDialogInvoiceId || event.defaultPrevented) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closePaymentDialog();
+      } else {
+        trapDialogTab(event, els.paymentDialog);
+      }
     });
 
     els.tenantSelect.addEventListener("change", () => {
@@ -350,6 +386,7 @@
     });
     if (els.batchUtilityInvoices) els.batchUtilityInvoices.addEventListener("click", batchCreateUtilityInvoices);
     els.createAllUtilityInvoices.addEventListener("click", batchCreateUtilityInvoices);
+    els.utilityProperty.addEventListener("change", changeUtilityProperty);
     [
       els.cycleUtilityMethod,
       els.cycleUtilityTotalUnits,
@@ -359,10 +396,8 @@
       els.cycleUtilityOther,
     ].forEach((input) => {
       input.addEventListener("input", () => {
-        cycleUtilityCalculation = readCycleUtilityCalculation();
-        draft.utilityCalculation = utilityCalculationForTenant(getTenant(draft.tenantId), cycleUtilityCalculation);
-        fillUtilityCalculationForm(draft.utilityCalculation);
-        markDirty();
+        captureUtilityInputs();
+        applyUtilityInputsToNewDraft();
         scheduleDraftRender({
           includeUtility: true,
           includeWorkflowPanels: true,
@@ -416,15 +451,16 @@
       renderDraftNow();
     });
 
+    els.propertyForm.addEventListener("submit", saveProperty);
+    els.propertyEditor.addEventListener("change", () => {
+      els.propertyName.value = state.properties.find((property) => property.id === els.propertyEditor.value)?.name || "";
+      els.propertyName.focus();
+    });
     els.tenantForm.addEventListener("submit", saveTenant);
     els.tenantPhone.addEventListener("blur", () => {
       els.tenantPhone.value = formatPhoneNumber(els.tenantPhone.value);
     });
-    els.addTenant.addEventListener("click", () => {
-      tenantEditorId = "";
-      fillTenantForm("");
-      setView("tenants");
-    });
+    els.addTenant.addEventListener("click", () => openTenantEditor(""));
     els.deleteTenant.addEventListener("click", deleteTenant);
     els.resetTenantForm.addEventListener("click", () => fillTenantForm(tenantEditorId));
     els.tenantList.addEventListener("click", handleTenantListClick);
@@ -458,6 +494,9 @@
     els.printInvoice.addEventListener("click", () => window.print());
     els.togglePreview.addEventListener("click", togglePreview);
     els.clearPaid.addEventListener("click", clearPaidInvoices);
+    els.invoiceSearch.addEventListener("input", renderInvoiceHistory);
+    els.invoicePeriodFilter.addEventListener("change", renderInvoiceHistory);
+    els.invoiceStatusFilter.addEventListener("change", renderInvoiceHistory);
     els.invoiceHistory.addEventListener("click", handleInvoiceHistoryClick);
     els.overviewInvoiceList.addEventListener("click", handleInvoiceHistoryClick);
     if (els.exportBackupSettings) els.exportBackupSettings.addEventListener("click", exportBackup);
@@ -465,7 +504,10 @@
       els.importBackupButton.addEventListener("click", () => els.importBackup.click());
     }
     if (els.importBackup) els.importBackup.addEventListener("change", importBackup);
-    if (els.restoreLatestBackup) els.restoreLatestBackup.addEventListener("click", restoreLatestBackup);
+    els.backupSnapshot.addEventListener("change", () => {
+      els.restoreLatestBackup.disabled = !els.backupSnapshot.value;
+    });
+    els.restoreLatestBackup.addEventListener("click", restoreSelectedBackup);
     if (els.exportInvoiceCsv) els.exportInvoiceCsv.addEventListener("click", exportInvoiceCsv);
     if (els.exportTenantStatementCsv) els.exportTenantStatementCsv.addEventListener("click", exportTenantStatementCsv);
     if (els.exportAuditCsv) els.exportAuditCsv.addEventListener("click", exportAuditCsv);
@@ -527,15 +569,23 @@
 
   function setInitialView() {
     const requestedView = normalizeViewName(window.location.hash.replace("#", ""));
-    setView(requestedView || "overview", { replaceHash: false, preserveDraft: true });
+    const resumeWorkflow = draftIsDirty && invoiceWorkflowFromView(requestedView) && requestedView !== currentWorkflow;
+    setView(resumeWorkflow ? currentWorkflow : requestedView, {
+      replaceHash: Boolean(resumeWorkflow),
+      preserveDraft: true,
+    });
   }
 
   function setView(viewName, options = {}) {
     const nextView = normalizeViewName(viewName);
     const workflowType = invoiceWorkflowFromView(nextView);
-    if (workflowType) {
-      setInvoiceWorkflow(workflowType, options);
+    if (workflowType && !setInvoiceWorkflow(workflowType, options)) {
+      if (window.location.hash !== `#${activeViewName}`) {
+        window.history.replaceState(null, "", `#${activeViewName}`);
+      }
+      return false;
     }
+    activeViewName = nextView;
     const activeViewId = workflowType ? "view-invoice" : `view-${nextView}`;
     document.querySelectorAll(".nav-tab").forEach((button) => {
       button.classList.toggle("is-active", button.dataset.view === nextView);
@@ -551,6 +601,7 @@
     }
     if (nextView === "overview") renderOverview(summary);
     window.scrollTo({ top: 0, behavior: options.instant ? "auto" : "smooth" });
+    return true;
   }
 
   function normalizeViewName(viewName) {
@@ -568,7 +619,6 @@
 
   function setInvoiceWorkflow(invoiceType, options = {}) {
     const nextType = workflowFromInvoiceType(invoiceType);
-    currentWorkflow = nextType;
     const draftType = normalizeInvoiceType(draft.invoiceType);
     const preserveLoadedDraft =
       options.preserveDraft === true &&
@@ -576,9 +626,9 @@
       workflowFromInvoiceType(draftType) === nextType;
 
     if (!preserveLoadedDraft && draftType !== nextType) {
-      startNewInvoice(nextType, { silent: true });
-      return;
+      return startNewInvoice(nextType, { silent: true });
     }
+    currentWorkflow = nextType;
     if (!preserveLoadedDraft) draft.invoiceType = nextType;
     if (!selectedInvoiceId) {
       applyTenantDefaultsToDraft(draft.tenantId || selectedTenantId, { force: false });
@@ -586,6 +636,7 @@
     renderInvoiceEditor();
     renderInvoicePreview();
     renderWorkflowPanels();
+    return true;
   }
 
   function renderSplash() {
@@ -692,6 +743,7 @@
   }
 
   function invoiceStatusLabel() {
+    if (draftIsDirty) return selectedInvoiceId ? "Unsaved changes" : "Draft";
     if (draft.status === "partial") return "Partially paid";
     if (draft.status === "paid") return "Paid";
     if (selectedInvoiceId && invoiceSavedToDrive(draft)) return "Saved to Drive";
@@ -803,6 +855,7 @@
           ${docFact("Issue date", formatDate(invoice.issueDate))}
           ${docFact("Due date", formatDate(invoice.dueDate))}
           ${docFact("Billing period", invoice.billingPeriod)}
+          ${invoice.propertyName ? docFact("Property", invoice.propertyName) : ""}
           ${docFact("Invoice type", invoiceTypeLabel(invoiceType))}
           ${docFact("Status", invoiceStatusText(invoice))}
         </div>
@@ -900,10 +953,12 @@
       els.utilityBatchSummary.textContent = "";
       return;
     }
-    const remaining = summary.missingUtilities.length;
+    const missing = utilityTenantsForProperty(summary.missingUtilities).length;
+    const hasAllocation = cycleUtilityCalculation.totalUnits > 0 && utilityCalculationDetails(cycleUtilityCalculation).hasTotal;
+    const remaining = hasAllocation ? utilityTenantsReadyToBill(summary).length : missing;
     els.utilityBatchSummary.textContent = remaining
       ? `${remaining} utility-billable tenant${remaining === 1 ? "" : "s"} still need ${summary.utilityPeriod} invoices.`
-      : `${summary.utilityPeriod} utility invoices are complete.`;
+      : `No remaining utility charges for ${selectedUtilityProperty().name} in ${summary.utilityPeriod}.`;
   }
 
   function applyUtilityCharge() {
@@ -933,9 +988,7 @@
   }
 
   async function batchCreateUtilityInvoices() {
-    cycleUtilityCalculation = readCycleUtilityCalculation();
-    draft.utilityCalculation = utilityCalculationForTenant(getTenant(draft.tenantId), cycleUtilityCalculation);
-    fillUtilityCalculationForm(draft.utilityCalculation);
+    captureUtilityInputs();
     if (!invoiceAllowsUtility(draft.invoiceType)) {
       showToast("Open the utility workflow first.");
       return;
@@ -949,16 +1002,20 @@
     }
 
     const summary = currentCycleSummary();
-    const tenants = summary.missingUtilities;
+    const property = selectedUtilityProperty();
+    const tenants = utilityTenantsReadyToBill(summary);
     if (!tenants.length) {
-      showToast(`${summary.utilityPeriod} utility invoices are already complete.`);
+      showToast(`No remaining positive utility charges for ${property.name} in ${summary.utilityPeriod}.`);
       return;
     }
 
-    const confirmed = window.confirm(
-      `Create ${tenants.length} utility invoice${tenants.length === 1 ? "" : "s"} for ${summary.utilityPeriod}?`
+    const amountToBill = tenants.reduce((total, tenant) =>
+      total + utilityCalculationDetails(utilityCalculationForTenant(tenant, baseCalculation)).share, 0
     );
-    if (!confirmed) return;
+    const confirmed = window.confirm(
+      `Create ${tenants.length} utility invoice${tenants.length === 1 ? "" : "s"} for ${property.name} in ${summary.utilityPeriod}, totaling ${formatMoney(amountToBill)}?`
+    );
+    if (!confirmed || !confirmDiscardInvoiceDraft()) return;
 
     const createdInvoices = tenants
       .map((tenant) => createUtilityInvoiceForTenant(tenant.id, baseCalculation, summary))
@@ -1003,17 +1060,47 @@
   }
 
   function renderInvoiceHistory() {
-    if (!state.invoices.length) {
-      els.invoiceHistory.innerHTML = `<div class="empty-state">No saved invoices yet.</div>`;
-      return;
+    const invoices = sortInvoicesByNewest(state.invoices);
+    const periods = new Map();
+    for (const invoice of invoices) {
+      const key = normalizeCycleLabel(invoice.billingPeriod);
+      if (key && !periods.has(key)) periods.set(key, invoice.billingPeriod);
     }
 
-    els.invoiceHistory.innerHTML = sortInvoicesByNewest(state.invoices)
+    const selectedPeriod = els.invoicePeriodFilter.value;
+    els.invoicePeriodFilter.replaceChildren(
+      new Option("All periods", ""),
+      ...[...periods].map(([key, label]) => new Option(label, key))
+    );
+    if (periods.has(selectedPeriod)) els.invoicePeriodFilter.value = selectedPeriod;
+
+    const periodFilter = els.invoicePeriodFilter.value;
+    const statusFilter = els.invoiceStatusFilter.value;
+    const searchTerms = els.invoiceSearch.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    const matching = invoices.filter((invoice) => {
+      if (periodFilter && !sameCycle(invoice.billingPeriod, periodFilter)) return false;
+      if (statusFilter && normalizeInvoiceStatus(invoice.status) !== statusFilter) return false;
+      if (!searchTerms.length) return true;
+      const tenant = getTenant(invoice.tenantId);
+      const searchText = [tenant?.name, tenant?.unit, invoice.propertyName, invoice.invoiceNumber]
+        .filter(Boolean).join(" ").toLowerCase();
+      return searchTerms.every((term) => searchText.includes(term));
+    });
+
+    els.invoiceFilterCount.textContent = `${matching.length} of ${invoices.length} invoices`;
+    if (!matching.length) {
+      const message = invoices.length ? "No invoices match these filters." : "No saved invoices yet.";
+      els.invoiceHistory.innerHTML = `<div class="empty-state">${message}</div>`;
+      return;
+    }
+    els.invoiceHistory.innerHTML = matching
       .map((invoice) => renderInvoiceCard(invoice, { showBillingPeriod: true, allowDelete: true }))
       .join("");
   }
 
   function renderTenants() {
+    renderPropertySelect(els.propertyEditor, els.propertyEditor.value, { addOption: true });
+    renderPropertySelect(els.tenantProperty, els.tenantProperty.value);
     const activeTenants = getActiveTenants();
     const inactiveTenants = getInactiveTenants();
     els.activeTenantCount.textContent = String(activeTenants.length);
@@ -1032,7 +1119,7 @@
         <article class="tenant-card${inactive ? " is-inactive" : ""}">
           <div>
             <h3>${escapeHtml(tenant.name)}</h3>
-            <p>${escapeHtml(tenant.unit || "No unit")} &middot; ${formatMoney(tenant.rent || 0)} rent &middot; ${formatMoney(
+            <p>${escapeHtml(propertyForTenant(tenant).name)} &middot; ${escapeHtml(tenant.unit || "No unit")} &middot; ${formatMoney(tenant.rent || 0)} rent &middot; ${formatMoney(
       tenant.securityDeposit || 0
     )} deposit${
       inactive ? " &middot; Inactive" : ""
@@ -1061,14 +1148,14 @@
     const deactivateButton = event.target.closest("[data-deactivate-tenant]");
 
     if (editButton) {
-      tenantEditorId = editButton.dataset.editTenant;
-      fillTenantForm(tenantEditorId);
+      openTenantEditor(editButton.dataset.editTenant);
       return;
     }
 
     if (invoiceButton) {
+      if (!confirmDiscardInvoiceDraft()) return;
       selectedTenantId = invoiceButton.dataset.createTenantInvoice;
-      startNewInvoice("rent");
+      startNewInvoice("rent", { discardConfirmed: true });
       setView("rent", { preserveDraft: true });
       return;
     }
@@ -1105,16 +1192,65 @@
     return getActiveTenants().filter(isUtilityBillableTenant);
   }
 
+  function propertyForTenant(tenant) {
+    return state.properties.find((property) => property.id === tenant?.propertyId) || state.properties[0];
+  }
+
+  function selectedUtilityProperty() {
+    return state.properties.find((property) => property.id === utilityPropertyId) || state.properties[0];
+  }
+
+  function utilityTenantsForProperty(tenants = getUtilityBillableTenants()) {
+    const property = selectedUtilityProperty();
+    return tenants.filter((tenant) => propertyForTenant(tenant).id === property.id);
+  }
+
+  function utilityTenantsReadyToBill(summary) {
+    return utilityTenantsForProperty(summary.missingUtilities).filter((tenant) =>
+      utilityCalculationDetails(utilityCalculationForTenant(tenant, cycleUtilityCalculation)).share > 0
+    );
+  }
+
+  function renderPropertySelect(select, selected, { addOption = false } = {}) {
+    const options = state.properties.map((property) => new Option(property.name, property.id));
+    if (addOption) options.unshift(new Option("Add a property", ""));
+    select.replaceChildren(...options);
+    if (options.some((option) => option.value === selected)) select.value = selected;
+  }
+
+  function saveProperty(event) {
+    event.preventDefault();
+    const name = els.propertyName.value.trim();
+    if (!name) return;
+    const id = els.propertyEditor.value;
+    if (state.properties.some((property) => property.id !== id && property.name.toLowerCase() === name.toLowerCase())) {
+      els.propertyName.setCustomValidity("A property already uses this name.");
+      els.propertyName.reportValidity();
+      els.propertyName.setCustomValidity("");
+      return;
+    }
+    const existing = state.properties.find((property) => property.id === id);
+    const property = existing || { id: cryptoId(), name };
+    if (existing) existing.name = name;
+    else state.properties.push(property);
+    if (!saveState(existing ? "Renamed property" : "Added property")) return;
+    renderAll();
+    els.propertyEditor.value = property.id;
+    els.propertyName.value = property.name;
+    if (!els.tenantId.value) els.tenantProperty.value = property.id;
+    showToast("Property saved.");
+  }
+
   function getSecurityDepositTenants() {
     return getActiveTenants().filter((tenant) => toNumber(tenant.securityDeposit) > 0);
   }
 
   function isUtilityBillableTenant(tenant) {
-    return tenant?.active !== false && !tenant.excludeUtilities;
+    return Boolean(tenant && tenant.active !== false && !tenant.excludeUtilities);
   }
 
   function selectableTenantsForCurrentWorkflow() {
-    if (currentWorkflow === "utility") return getUtilityBillableTenants();
+    if (currentWorkflow === "utility") return utilityTenantsForProperty();
     if (currentWorkflow === "security") return getSecurityDepositTenants();
     return getActiveTenants();
   }
@@ -1128,7 +1264,7 @@
   }
 
   function firstUtilityBillableTenantId() {
-    return getUtilityBillableTenants()[0]?.id || "";
+    return utilityTenantsForProperty()[0]?.id || "";
   }
 
   function firstSecurityDepositTenantId() {
@@ -1169,6 +1305,8 @@
     if (currentWorkflow === "rent") {
       renderRentBatchPanel(summary);
     } else if (currentWorkflow === "utility") {
+      loadUtilityInputs(summary.utilityPeriod);
+      renderPropertySelect(els.utilityProperty, utilityPropertyId);
       if (refillCycleUtilityForm) fillCycleUtilityCalculationForm(cycleUtilityCalculation);
       renderUtilityBatchPanel(summary);
     } else {
@@ -1241,19 +1379,19 @@
 
   function renderUtilityBatchPanel(summary = currentCycleSummary()) {
     const details = utilityCalculationDetails(cycleUtilityCalculation);
-    els.utilityBatchHeading.textContent = `${summary.utilityPeriod} Utilities`;
+    els.utilityBatchHeading.textContent = `${selectedUtilityProperty().name} · ${summary.utilityPeriod} utilities`;
     els.utilityBatchCopy.textContent = `Rent cycle due ${formatDate(summary.dueDate)}. ${
       details.hasTotal ? `Total utility bills: ${formatMoney(details.totalCharges)}.` : "Enter utility bills to calculate tenant shares."
     }`;
     els.createAllUtilityInvoices.disabled =
-      summary.missingUtilities.length === 0 || !details.hasTotal || cycleUtilityCalculation.totalUnits <= 0;
+      !details.hasTotal || utilityTenantsReadyToBill(summary).length === 0;
     renderUtilityAllocationList(summary);
   }
 
   function renderUtilityAllocationList(summary = currentCycleSummary()) {
-    const tenants = summary.utilityBillableTenants;
+    const tenants = utilityTenantsForProperty(summary.utilityBillableTenants);
     if (!tenants.length) {
-      els.utilityAllocationList.innerHTML = `<div class="empty-state">No active tenants are billable for utilities.</div>`;
+      els.utilityAllocationList.innerHTML = `<div class="empty-state">No active tenants are billable for utilities at this property.</div>`;
       return;
     }
     els.utilityAllocationList.innerHTML = tenants.map((tenant) => renderUtilityAllocationRow(tenant, summary)).join("");
@@ -1261,18 +1399,20 @@
 
   function renderUtilityAllocationRow(tenant, summary) {
     const invoice = currentUtilityInvoiceForTenant(tenant.id, summary);
-    const calculation = utilityCalculationForTenant(tenant, cycleUtilityCalculation);
+    const calculation = invoice
+      ? normalizeUtilityCalculation(invoice.utilityCalculation)
+      : utilityCalculationForTenant(tenant, cycleUtilityCalculation);
     const details = utilityCalculationDetails(calculation);
-    const status = invoice ? invoiceStatusText(invoice) : "Not created";
+    const status = invoice ? invoiceStatusText(invoice) : details.hasTotal && details.share <= 0 ? "No charge" : "Not created";
     const amount = invoice
       ? invoiceCycleAmount(invoice, details.share)
       : details.hasTotal && details.share > 0
         ? formatMoney(details.share)
         : "$0.00";
-    const detail =
-      calculation.method === "equalSplit"
-        ? `${formatNumber(calculation.totalUnits)} shares`
-        : `${formatNumber(calculation.tenantUnits)} of ${formatNumber(calculation.totalUnits)} occupancy units`;
+    const allocation = calculation.method === "equalSplit"
+      ? `${formatNumber(calculation.totalUnits)} shares`
+      : `${formatNumber(calculation.tenantUnits)} of ${formatNumber(calculation.totalUnits)} occupancy units`;
+    const detail = invoice?.propertyName ? `${invoice.propertyName} · ${allocation}` : allocation;
     return renderCycleRow({
       tenant,
       title: [tenant.name, tenant.unit].filter(Boolean).join(" - "),
@@ -1356,6 +1496,56 @@
     return invoice?.status === "paid";
   }
 
+  function loadUtilityInputs(period) {
+    const property = selectedUtilityProperty();
+    utilityPropertyId = property.id;
+    const key = UTILITY_INPUTS_PREFIX + JSON.stringify([observedStateReplacementToken, property.id, normalizeCycleLabel(period)]);
+    if (key === utilityInputKey) return;
+    utilityInputKey = key;
+    cycleUtilityCalculation = normalizeUtilityCalculation(null);
+    try {
+      const saved = sessionStorage.getItem(key);
+      if (saved) {
+        cycleUtilityCalculation = normalizeUtilityCalculation(JSON.parse(saved));
+        return;
+      }
+    } catch (error) {
+      console.warn("Unable to load property utility inputs.", error);
+    }
+    const prior = state.invoices.find((invoice) =>
+      invoice.propertyId === property.id &&
+      sameCycle(invoice.billingPeriod, period) &&
+      invoiceIncludesUtility(invoice)
+    );
+    if (prior) cycleUtilityCalculation = normalizeUtilityCalculation(prior.utilityCalculation);
+  }
+
+  function captureUtilityInputs() {
+    cycleUtilityCalculation = normalizeUtilityCalculation(readCycleUtilityCalculation());
+    try {
+      if (utilityInputKey) sessionStorage.setItem(utilityInputKey, JSON.stringify(cycleUtilityCalculation));
+    } catch (error) {
+      console.warn("Unable to keep property utility inputs after reload.", error);
+    }
+  }
+
+  function applyUtilityInputsToNewDraft() {
+    if (selectedInvoiceId || !invoiceAllowsUtility(draft.invoiceType)) return;
+    draft.utilityCalculation = utilityCalculationForTenant(getTenant(draft.tenantId), cycleUtilityCalculation);
+    fillUtilityCalculationForm(draft.utilityCalculation);
+  }
+
+  function changeUtilityProperty() {
+    if (!confirmDiscardInvoiceDraft()) {
+      els.utilityProperty.value = utilityPropertyId;
+      return;
+    }
+    utilityPropertyId = els.utilityProperty.value;
+    cancelScheduledDraftRender();
+    startNewInvoice("utility", { silent: true, discardConfirmed: true });
+    renderWorkflowPanels();
+  }
+
   function fillCycleUtilityCalculationForm(calculation) {
     const current = normalizeUtilityCalculation(calculation);
     els.cycleUtilityMethod.value = current.method;
@@ -1392,6 +1582,7 @@
     }
 
     if (rentButton) {
+      if (!confirmDiscardInvoiceDraft()) return;
       const invoice = createRentInvoiceForTenant(rentButton.dataset.createRentInvoice);
       if (!invoice) return;
       await finalizeCreatedInvoices([invoice], {
@@ -1405,7 +1596,8 @@
     }
 
     if (utilityButton) {
-      cycleUtilityCalculation = readCycleUtilityCalculation();
+      if (!confirmDiscardInvoiceDraft()) return;
+      captureUtilityInputs();
       const invoice = createUtilityInvoiceForTenant(utilityButton.dataset.createUtilityInvoice, cycleUtilityCalculation);
       if (!invoice) return;
       await finalizeCreatedInvoices([invoice], {
@@ -1419,6 +1611,7 @@
     }
 
     if (securityButton) {
+      if (!confirmDiscardInvoiceDraft()) return;
       const invoice = createSecurityDepositInvoiceForTenant(securityButton.dataset.createSecurityDepositInvoice);
       if (!invoice) return;
       await finalizeCreatedInvoices([invoice], {
@@ -1442,7 +1635,7 @@
     const confirmed = window.confirm(
       `Create ${tenants.length} rent invoice${tenants.length === 1 ? "" : "s"} for ${summary.period}?`
     );
-    if (!confirmed) return;
+    if (!confirmed || !confirmDiscardInvoiceDraft()) return;
 
     const createdInvoices = tenants.map((tenant) => createRentInvoiceForTenant(tenant.id, summary)).filter(Boolean);
     if (!createdInvoices.length) {
@@ -1462,8 +1655,8 @@
   async function finalizeCreatedInvoices(invoices, options) {
     if (!invoices.length) return false;
     const { workflow, saveReason, driveActionLabel, driveSuccessMessage, localMessage } = options;
-    selectInvoiceForWorkflow(invoices[0], workflow);
     if (!saveState(saveReason)) return false;
+    selectInvoiceForWorkflow(invoices[0], workflow);
     renderAll();
     setView(workflow, { preserveDraft: true });
     const uploadDraftRevision = draftEditRevision;
@@ -1486,6 +1679,7 @@
   }
 
   function selectInvoiceForWorkflow(invoice, workflow) {
+    clearInvoiceDraft();
     selectedInvoiceId = invoice.id;
     selectedTenantId = invoice.tenantId;
     draft = clone(invoice);
@@ -1522,7 +1716,7 @@
         tenants.length === 1 ? "" : "s"
       } using the ${summary.period} billing period?`
     );
-    if (!confirmed) return;
+    if (!confirmed || !confirmDiscardInvoiceDraft()) return;
 
     const createdInvoices = tenants
       .map((tenant) => createSecurityDepositInvoiceForTenant(tenant.id, summary))
@@ -1567,8 +1761,8 @@
       tenantId,
       {
         invoiceType: "utility",
-        isEligible: isUtilityBillableTenant,
-        invalidMessage: "Choose a utility-billable tenant before creating a utility invoice.",
+        isEligible: (tenant) => isUtilityBillableTenant(tenant) && propertyForTenant(tenant).id === selectedUtilityProperty().id,
+        invalidMessage: "Choose a utility-billable tenant at the selected property.",
         findExisting: currentUtilityInvoiceForTenant,
         duplicateMessage: "Utility invoice already exists.",
         billingPeriod: (cycleSummary) => cycleSummary.utilityPeriod,
@@ -1630,13 +1824,15 @@
 
   function openInvoiceById(invoiceId, options = {}) {
     const invoice = state.invoices.find((item) => item.id === invoiceId);
-    if (!invoice) return false;
+    if (!invoice || !confirmDiscardInvoiceDraft()) return false;
+    clearInvoiceDraft();
     selectedInvoiceId = invoice.id;
     selectedTenantId = invoice.tenantId;
     draft = clone(invoice);
     currentWorkflow = workflowFromInvoiceType(invoice.invoiceType);
     if (currentWorkflow === "utility") {
-      cycleUtilityCalculation = normalizeUtilityCalculation(invoice.utilityCalculation);
+      utilityPropertyId = invoice.propertyId || propertyForTenant(getTenant(invoice.tenantId)).id;
+      loadUtilityInputs(currentCycleSummary().utilityPeriod);
     }
     renderAll();
     setView(currentWorkflow, { preserveDraft: true });
@@ -1660,7 +1856,20 @@
   function renderOverview(summary = currentCycleSummary()) {
     if (!els.overviewCycleLabel) return;
     els.overviewCycleLabel.textContent = `Rent: ${summary.period} | Utilities: ${summary.utilityPeriod} | Due ${formatDate(summary.dueDate)}`;
-    els.overviewCycleStatus.textContent = summary.openInvoices ? `${summary.openInvoices} open` : "Clear";
+    const pending = [
+      { view: "rent", label: "Create rent invoices", count: summary.missingRent.length },
+      { view: "utility", label: "Calculate utilities", count: summary.missingUtilities.length },
+      { view: "security", label: "Create deposit invoices", count: summary.missingSecurityDeposits.length },
+    ];
+    const remaining = pending.reduce((sum, step) => sum + step.count, 0);
+    els.overviewCycleStatus.textContent = remaining ? `${remaining} to bill`
+      : summary.openInvoices ? `${summary.openInvoices} open` : "Clear";
+    const nextAction = pending.find((step) => step.count > 0);
+    els.overviewNextAction.hidden = !nextAction;
+    if (nextAction) {
+      els.overviewNextAction.dataset.view = nextAction.view;
+      els.overviewNextAction.textContent = `${nextAction.label} (${nextAction.count})`;
+    }
     els.cycleExpectedRent.textContent = formatMoney(summary.expectedRent);
     els.cycleRentInvoiced.textContent = formatMoney(summary.rentInvoiced);
     els.cycleUtilityInvoiced.textContent = formatMoney(summary.utilityInvoiced);
@@ -2214,9 +2423,10 @@
     if (!purpose) {
       return '<button class="small-button" type="button" disabled title="No recorded payment details are available for this paid invoice.">Email unavailable</button>';
     }
+    const label = purpose === "payment_received" ? "Receipt" : "Email";
     return `<button class="small-button" data-email-invoice="${escapeAttr(
       invoice.id
-    )}" data-email-purpose="${escapeAttr(purpose)}" type="button">Email</button>`;
+    )}" data-email-purpose="${escapeAttr(purpose)}" type="button">${label}</button>`;
   }
 
   function buildInvoiceEmail(purpose, invoice, payment) {
@@ -2232,7 +2442,7 @@
     const landlord = state.landlord || {};
     const firstName = emailTextPart(tenant?.name).split(/\s+/)[0] || "there";
     const invoiceNumber = emailTextPart(invoice.invoiceNumber) || "your invoice";
-    const invoiceType = emailTextPart(invoiceTypeLabel(invoice.invoiceType)).toLowerCase() || "rental";
+    const invoiceType = emailTextPart(invoiceTypeLabel(invoice.invoiceType)).toLowerCase().replace(/ invoice$/, "") || "rental";
     const billingPeriod = emailTextPart(invoice.billingPeriod) || "the current billing period";
     const balance = calculateTotal(invoice);
     const signOff = ["", "Thank you,", emailTextPart(landlord.name) || "Rent Ledger"];
@@ -2326,7 +2536,7 @@
     const tenant = getTenant(invoice.tenantId);
     emailDialogState = {
       invoiceId: invoice.id,
-      fingerprint: emailInvoiceFingerprint(invoice, tenant, state.landlord),
+      fingerprint: invoiceReviewFingerprint(invoice, tenant, state.landlord),
       storageValue: localStorage.getItem(STORAGE_KEY) || "",
       purpose: selectedPurpose,
       returnFocus: document.activeElement,
@@ -2424,10 +2634,10 @@
     if (els.emailPurpose) els.emailPurpose.disabled = emailSendInFlight;
     if (els.emailSubject) els.emailSubject.disabled = emailSendInFlight;
     if (els.emailBody) els.emailBody.disabled = emailSendInFlight;
-    els.emailSend.textContent = emailSendInFlight
-      ? "Sending..."
-      : emailDialogState?.sentMessageId
-        ? "Sent"
+    els.emailSend.textContent = emailDialogState?.sentMessageId
+      ? "Sent"
+      : emailSendInFlight
+        ? "Sending..."
         : emailDialogState?.deliveryUncertain
           ? "Check Sent"
           : "Send";
@@ -2440,9 +2650,12 @@
       closeEmailDialog();
       return;
     }
-    if (event.key !== "Tab") return;
+    trapDialogTab(event, els.emailDialog);
+  }
 
-    const focusable = [...els.emailDialog.querySelectorAll(
+  function trapDialogTab(event, dialog) {
+    if (event.key !== "Tab") return;
+    const focusable = [...dialog.querySelectorAll(
       'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
     )].filter((element) => !element.hidden && element.getClientRects().length > 0);
     if (!focusable.length) {
@@ -2452,10 +2665,10 @@
 
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
-    if (event.shiftKey && (document.activeElement === first || !els.emailDialog.contains(document.activeElement))) {
+    if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
       event.preventDefault();
       last.focus();
-    } else if (!event.shiftKey && (document.activeElement === last || !els.emailDialog.contains(document.activeElement))) {
+    } else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
       event.preventDefault();
       first.focus();
     }
@@ -2494,7 +2707,7 @@
   }
 
   async function sendInvoiceEmail() {
-    if (emailSendInFlight || !emailDialogState) return;
+    if (emailSendInFlight || !emailDialogState || emailDialogState.sentMessageId || emailDialogState.deliveryUncertain) return;
     saveEmailSettings(false);
     if (!emailOriginAllowed()) {
       setEmailDialogStatus(`Direct email is available only at ${EMAIL_PRODUCTION_ORIGIN}.`, "error");
@@ -2580,15 +2793,18 @@
         throw error;
       }
 
-      persistEmailAudit({
+      emailDialogState.sentMessageId = responseBody.id;
+      setEmailDialogStatus(`Sent to ${to} through Gmail.`, "success");
+      updateEmailDialogControls();
+      const auditSaved = await persistEmailAudit({
         purpose,
         invoiceNumber: invoice.invoiceNumber || "Invoice",
         sender: from,
         recipient: to,
-        gmailMessageId: responseBody.id,
       });
-      emailDialogState.sentMessageId = responseBody.id;
-      setEmailDialogStatus(`Sent to ${to} through Gmail.`, "success");
+      if (!auditSaved) {
+        setEmailDialogStatus(`Sent to ${to} through Gmail. The local audit entry could not be saved.`, "error");
+      }
       showToast("Email sent.");
     } catch (error) {
       console.error(error);
@@ -2607,7 +2823,7 @@
     }
     const invoice = state.invoices.find((item) => item.id === emailDialogState.invoiceId);
     const tenant = invoice ? getTenant(invoice.tenantId) : null;
-    if (!invoice || emailInvoiceFingerprint(invoice, tenant, state.landlord) !== emailDialogState.fingerprint) {
+    if (!invoice || invoiceReviewFingerprint(invoice, tenant, state.landlord) !== emailDialogState.fingerprint) {
       throw new Error("Invoice or contact details changed. Close this email and review the current data before sending.");
     }
     const storedFingerprint = storedEmailInvoiceFingerprint(emailDialogState.invoiceId);
@@ -2620,7 +2836,7 @@
     return invoice;
   }
 
-  function emailInvoiceFingerprint(invoice, tenant, landlord) {
+  function invoiceReviewFingerprint(invoice, tenant, landlord) {
     if (!invoice) return "";
     return JSON.stringify({
       invoice: {
@@ -2631,10 +2847,13 @@
         issueDate: String(invoice.issueDate || ""),
         dueDate: String(invoice.dueDate || ""),
         billingPeriod: String(invoice.billingPeriod || ""),
+        propertyId: String(invoice.propertyId || ""),
+        propertyName: String(invoice.propertyName || ""),
         lineItems: (Array.isArray(invoice.lineItems) ? invoice.lineItems : []).map((item) => ({
           type: String(item?.type || ""),
           description: String(item?.description || ""),
           amount: toNumber(item?.amount),
+          generatedUtility: Boolean(item?.generatedUtility),
         })),
         utilityCalculation: normalizeUtilityCalculation(invoice.utilityCalculation),
         previousBalance: toNumber(invoice.previousBalance),
@@ -2674,7 +2893,7 @@
       const tenants = Array.isArray(stored.tenants) ? stored.tenants : [];
       const invoice = invoices.find((item) => item?.id === invoiceId);
       const tenant = invoice ? tenants.find((item) => item?.id === invoice.tenantId) : null;
-      return emailInvoiceFingerprint(invoice, tenant, stored.landlord || {});
+      return invoiceReviewFingerprint(invoice, tenant, stored.landlord || {});
     } catch (error) {
       console.warn("Unable to verify the saved invoice before email.", error);
       return "";
@@ -2886,25 +3105,41 @@
     setEmailDialogStatus(message || "Email could not be sent. No email was confirmed sent.", "error");
   }
 
-  function persistEmailAudit(details) {
-    if (stateReplacementIsPending()) reloadAfterExternalStateReplacement();
-    mergeLatestAuditEvents();
-    const event = {
-      id: cryptoId(),
-      createdAt: new Date().toISOString(),
-      type: "email",
-      message: `Sent ${emailPurposeLabel(details.purpose)} for ${details.invoiceNumber} to ${details.recipient}.`,
-      tenantCount: state.tenants.length,
-      invoiceCount: state.invoices.length,
-      emailPurpose: details.purpose,
-      invoiceNumber: String(details.invoiceNumber || ""),
-      sender: String(details.sender || ""),
-      recipient: String(details.recipient || ""),
-    };
-    state.auditEvents = [event, ...normalizeAuditEvents(state.auditEvents)].slice(0, MAX_AUDIT_EVENTS);
-    if (saveState(event.message, { audit: false })) return true;
-    console.warn("Email was sent, but its local audit event could not be saved.");
-    return false;
+  async function persistEmailAudit(details) {
+    try {
+      return (await withDriveStateLock(() => {
+        const value = localStorage.getItem(STORAGE_KEY);
+        const latest = readFullBackup(value);
+        const token = readStateReplacementToken();
+        latest.closedPeriods = readCanonicalClosedPeriods(latest.closedPeriods);
+        const sameLedger = !stateReplacementIsPending() && !ledgerDataChanged(value);
+        const event = {
+          id: cryptoId(),
+          createdAt: new Date().toISOString(),
+          type: "email",
+          message: `Sent ${emailPurposeLabel(details.purpose)} for ${details.invoiceNumber} to ${details.recipient}.`,
+          tenantCount: latest.tenants.length,
+          invoiceCount: latest.invoices.length,
+          emailPurpose: details.purpose,
+          invoiceNumber: String(details.invoiceNumber || ""),
+          sender: String(details.sender || ""),
+          recipient: String(details.recipient || ""),
+        };
+        const entries = [event, ...readLocalEmailAudit(token)].slice(0, MAX_AUDIT_EVENTS);
+        localStorage.setItem(EMAIL_AUDIT_KEY, JSON.stringify({ token, entries }));
+        latest.auditEvents = mergeAuditEvents(latest.auditEvents, entries);
+        state.auditEvents = mergeAuditEvents(state.auditEvents, latest.auditEvents);
+        stateWriteRevision += 1;
+        recordLocalBackup(event.message, latest);
+        renderBackupStatus();
+        renderAuditTrail();
+        if (sameLedger) queueDriveSync(event.message);
+        return true;
+      })) === true;
+    } catch (error) {
+      console.warn("Email was sent, but its local audit event could not be saved.", error);
+      return false;
+    }
   }
 
   function emailPurposeLabel(purpose) {
@@ -2929,6 +3164,7 @@
     const paid = isInvoicePaid(invoice);
     const detailParts = [invoiceTypeLabel(invoice.invoiceType)];
     if (showBillingPeriod) detailParts.push(invoice.billingPeriod || "");
+    if (invoice.propertyName) detailParts.push(invoice.propertyName);
     detailParts.push(formatMoney(calculateTotal(invoice)), invoiceStatusText(invoice));
 
     return `
@@ -3001,6 +3237,7 @@
       return null;
     }
 
+    if (!confirmAdditionalCycleInvoice(invoice, existingInvoice)) return null;
     if (
       !confirmLockedInvoiceChange(
         [existingInvoice, invoice],
@@ -3008,6 +3245,14 @@
       )
     ) {
       return null;
+    }
+    if (existingInvoice) {
+      invoice.payments = normalizeInvoicePayments(existingInvoice.payments);
+      if (invoice.payments.length) {
+        invoice.status = calculateTotal(invoice) <= 0 ? "paid" : "partial";
+      } else if (existingInvoice.status === "paid" && calculateTotal(existingInvoice) <= 0 && calculateTotal(invoice) > 0) {
+        invoice.status = "open";
+      }
     }
     if (existingIndex >= 0) {
       state.invoices[existingIndex] = invoice;
@@ -3018,10 +3263,32 @@
     selectedInvoiceId = invoice.id;
     draft = clone(invoice);
     if (!saveState(reason)) return null;
+    clearInvoiceDraft();
     return invoice;
   }
 
+  function confirmAdditionalCycleInvoice(invoice, existingInvoice) {
+    if (!normalizeCycleLabel(invoice.billingPeriod)) return true;
+    const sameSavedCycle = existingInvoice?.tenantId === invoice.tenantId &&
+      sameCycle(existingInvoice.billingPeriod, invoice.billingPeriod);
+    for (const [label, includesCharge] of [["rent", invoiceIncludesRent], ["utility", invoiceIncludesUtility]]) {
+      if (!includesCharge(invoice) || (sameSavedCycle && includesCharge(existingInvoice))) continue;
+      const alreadyBilled = state.invoices.find((saved) =>
+        saved.id !== invoice.id &&
+        saved.tenantId === invoice.tenantId &&
+        sameCycle(saved.billingPeriod, invoice.billingPeriod) &&
+        includesCharge(saved)
+      );
+      if (alreadyBilled && !window.confirm(
+        `${alreadyBilled.invoiceNumber || "An invoice"} already bills ${label} for this tenant in ${invoice.billingPeriod}. Save an additional ${label} charge?`
+      )) return false;
+    }
+    return true;
+  }
+
   function startNewInvoice(invoiceType = currentWorkflow || draft?.invoiceType || "rent", options = {}) {
+    if (!options.discardConfirmed && !confirmDiscardInvoiceDraft()) return false;
+    clearInvoiceDraft();
     selectedInvoiceId = "";
     const nextType = workflowFromInvoiceType(invoiceType);
     currentWorkflow = nextType;
@@ -3035,18 +3302,21 @@
     const canKeepTenant =
       currentTenant &&
       currentTenant.active !== false &&
-      (nextType !== "utility" || isUtilityBillableTenant(currentTenant)) &&
+      (nextType !== "utility" || (isUtilityBillableTenant(currentTenant) &&
+        propertyForTenant(currentTenant).id === selectedUtilityProperty().id)) &&
       (nextType !== "security" || toNumber(currentTenant.securityDeposit) > 0);
     const tenantId = canKeepTenant ? selectedTenantId : fallbackTenantId;
     selectedTenantId = tenantId || "";
     draft = createBlankInvoice(selectedTenantId, nextType);
     if (nextType === "utility") {
+      loadUtilityInputs(currentCycleSummary().utilityPeriod);
       draft.utilityCalculation = utilityCalculationForTenant(getTenant(selectedTenantId), cycleUtilityCalculation);
     }
     renderInvoiceEditor();
     renderInvoicePreview();
     renderOverview();
     if (!options.silent) showToast("Fresh invoice form ready.");
+    return true;
   }
 
   function setInvoicePaid(invoiceId, paid) {
@@ -3067,11 +3337,13 @@
       clearInvoiceDriveMetadata(invoice);
       invoice.updatedAt = new Date().toISOString();
       if (!saveState("Marked invoice paid")) return;
+      updateDraftPayment(invoice);
       renderAll();
       showToast("Invoice marked paid.");
       return;
     }
     paymentDialogInvoiceId = invoice.id;
+    paymentDialogReturnFocus = document.activeElement;
     els.partialPaymentFields.hidden = true;
     els.partialPaymentAmount.value = "";
     els.partialPaymentAmount.max = String(balance);
@@ -3091,10 +3363,15 @@
   }
 
   function closePaymentDialog() {
+    const opener = paymentDialogReturnFocus?.isConnected
+      ? paymentDialogReturnFocus
+      : document.querySelector(`.view.is-active [data-toggle-paid-invoice="${CSS.escape(paymentDialogInvoiceId)}"]`);
     paymentDialogInvoiceId = "";
+    paymentDialogReturnFocus = null;
     els.paymentDialog.hidden = true;
     els.partialPaymentFields.hidden = true;
     els.partialPaymentAmount.value = "";
+    opener?.focus({ preventScroll: true });
   }
 
   function recordInvoicePayment(invoiceId, mode) {
@@ -3107,8 +3384,9 @@
       clearInvoiceDriveMetadata(invoice);
       invoice.updatedAt = new Date().toISOString();
       if (!saveState("Marked invoice paid")) return;
-      closePaymentDialog();
+      updateDraftPayment(invoice);
       renderAll();
+      closePaymentDialog();
       showToast("Invoice marked paid.");
       return;
     }
@@ -3136,13 +3414,23 @@
     invoice.status = calculateTotal(invoice) <= 0 ? "paid" : "partial";
     clearInvoiceDriveMetadata(invoice);
     invoice.updatedAt = new Date().toISOString();
-    if (selectedInvoiceId === invoiceId) {
-      draft = clone(invoice);
-    }
     if (!saveState(invoice.status === "paid" ? "Marked invoice paid" : "Recorded partial payment")) return;
-    closePaymentDialog();
+    updateDraftPayment(invoice);
     renderAll();
+    closePaymentDialog();
     showToast(invoice.status === "paid" ? "Invoice marked paid." : "Partial payment recorded.");
+  }
+
+  function updateDraftPayment(invoice) {
+    if (selectedInvoiceId !== invoice.id) return;
+    if (!draftIsDirty) {
+      draft = clone(invoice);
+      return;
+    }
+    draft.payments = normalizeInvoicePayments(invoice.payments);
+    draft.status = invoice.status;
+    clearInvoiceDriveMetadata(draft);
+    rememberInvoiceDraft();
   }
 
   function paymentDialogCopy(invoice) {
@@ -3167,10 +3455,8 @@
     invoice.payments = [];
     clearInvoiceDriveMetadata(invoice);
     invoice.updatedAt = new Date().toISOString();
-    if (selectedInvoiceId === invoiceId) {
-      draft = clone(invoice);
-    }
     if (!saveState("Reopened invoice")) return;
+    updateDraftPayment(invoice);
     renderAll();
     showToast("Invoice reopened.");
   }
@@ -3206,7 +3492,7 @@
       if (!window.confirm(deleteMessage)) return;
       if (!confirmLockedInvoiceChange(invoice, "delete this invoice")) return;
       state.invoices = state.invoices.filter((invoice) => invoice.id !== id);
-      if (selectedInvoiceId === id) startNewInvoice();
+      if (selectedInvoiceId === id) startNewInvoice(currentWorkflow, { discardConfirmed: true });
       if (!saveState("Deleted invoice")) return;
       renderAll();
       showToast("Invoice deleted.");
@@ -3243,7 +3529,7 @@
     const deletedIds = new Set(deletablePaidInvoices.map((invoice) => invoice.id));
     state.invoices = state.invoices.filter((invoice) => !deletedIds.has(invoice.id));
     if (selectedInvoiceId && !state.invoices.some((invoice) => invoice.id === selectedInvoiceId)) {
-      startNewInvoice();
+      startNewInvoice(currentWorkflow, { discardConfirmed: true });
     }
     if (
       !saveState(
@@ -3274,6 +3560,7 @@
       id,
       name: els.tenantName.value.trim(),
       unit: els.tenantUnit.value.trim(),
+      propertyId: els.tenantProperty.value || state.properties[0].id,
       address: els.tenantAddress.value.trim(),
       email: els.tenantEmail.value.trim(),
       phone: formatPhoneNumber(els.tenantPhone.value),
@@ -3317,6 +3604,12 @@
     showToast("Tenant saved.");
   }
 
+  function openTenantEditor(id) {
+    fillTenantForm(id);
+    els.tenantProfilePanel.scrollIntoView({ block: "start" });
+    els.tenantName.focus({ preventScroll: true });
+  }
+
   function fillTenantForm(id) {
     const tenant = getTenant(id) || {
       id: "",
@@ -3336,12 +3629,13 @@
     els.tenantId.value = tenant.id;
     els.tenantName.value = tenant.name || "";
     els.tenantUnit.value = tenant.unit || "";
+    renderPropertySelect(els.tenantProperty, propertyForTenant(tenant).id);
     els.tenantAddress.value = tenant.address || "";
     els.tenantEmail.value = tenant.email || "";
     els.tenantPhone.value = formatPhoneNumber(tenant.phone);
     els.tenantRent.value = normalizeNumberInput(tenant.rent);
     els.tenantSecurityDeposit.value = normalizeNumberInput(tenant.securityDeposit);
-    els.tenantUtilityUnits.value = normalizeNumberInput(tenant.utilityUnits || 1);
+    els.tenantUtilityUnits.value = String(tenant.utilityUnits ?? 1);
     els.tenantMemo.value = tenant.memo || "";
     els.tenantActive.checked = tenant.active !== false;
     els.tenantExcludeUtilities.checked = Boolean(tenant.excludeUtilities);
@@ -3644,8 +3938,12 @@
   }
 
   function getDraftSnapshot() {
+    const property = !selectedInvoiceId && invoiceAllowsUtility(draft.invoiceType)
+      ? propertyForTenant(getTenant(draft.tenantId || selectedTenantId))
+      : null;
     return {
       ...clone(draft),
+      ...(property ? { propertyId: property.id, propertyName: property.name } : {}),
       tenantId: draft.tenantId || selectedTenantId,
       invoiceType: normalizeInvoiceType(draft.invoiceType),
       status: draft.status || "open",
@@ -3665,6 +3963,7 @@
   function createBlankInvoice(tenantId, invoiceType = "rent") {
     const tenant = getTenant(tenantId);
     const normalizedType = normalizeInvoiceType(invoiceType);
+    const property = tenant && invoiceAllowsUtility(normalizedType) ? propertyForTenant(tenant) : null;
     const issueDate = toDateInput(new Date());
     const rentCycleDate = currentRentCycleDate();
     const dueDate = toDateInput(firstDayOfMonth(rentCycleDate));
@@ -3673,6 +3972,7 @@
       id: "",
       tenantId,
       invoiceType: normalizedType,
+      ...(property ? { propertyId: property.id, propertyName: property.name } : {}),
       invoiceNumber,
       issueDate,
       dueDate,
@@ -3779,7 +4079,7 @@
   function defaultUtilityCalculation(tenant) {
     return {
       method: "occupancyUnits",
-      tenantUnits: toNumber(tenant?.utilityUnits || 1),
+      tenantUnits: toNumber(tenant?.utilityUnits ?? 1),
       totalUnits: 0,
       electric: 0,
       waterSewer: 0,
@@ -3858,10 +4158,60 @@
 
   function markDirty() {
     draftEditRevision += 1;
+    draftIsDirty = true;
     if (selectedInvoiceId) clearInvoiceDriveMetadata(draft);
-    els.saveState.textContent = selectedInvoiceId ? "Unsaved changes" : "Draft";
-    if (draft.status !== "paid") {
-      els.invoiceStatus.textContent = selectedInvoiceId ? "Unsaved changes" : "Draft";
+    rememberInvoiceDraft();
+    els.saveState.textContent = invoiceStatusLabel();
+    els.invoiceStatus.textContent = invoiceStatusLabel();
+  }
+
+  function confirmDiscardInvoiceDraft() {
+    return !draftIsDirty || window.confirm("This invoice has unsaved changes. Discard them and continue?");
+  }
+
+  function rememberInvoiceDraft() {
+    try {
+      const saved = state.invoices.find((invoice) => invoice.id === selectedInvoiceId);
+      sessionStorage.setItem(INVOICE_DRAFT_KEY, JSON.stringify({
+        selectedInvoiceId,
+        invoice: getDraftSnapshot(),
+        savedFingerprint: invoiceReviewFingerprint(saved, getTenant(saved?.tenantId), state.landlord),
+        replacementToken: observedStateReplacementToken,
+      }));
+    } catch (error) {
+      console.warn("Unable to keep the invoice draft after reload.", error);
+    }
+  }
+
+  function restoreInvoiceDraft() {
+    try {
+      const remembered = JSON.parse(sessionStorage.getItem(INVOICE_DRAFT_KEY) || "null");
+      if (!remembered?.invoice || remembered.replacementToken !== observedStateReplacementToken) return;
+      const saved = state.invoices.find((invoice) => invoice.id === remembered.selectedInvoiceId);
+      if (remembered.selectedInvoiceId &&
+        (!saved || invoiceReviewFingerprint(saved, getTenant(saved.tenantId), state.landlord) !== remembered.savedFingerprint)) return;
+      if (!getTenant(remembered.invoice.tenantId)) return;
+
+      selectedInvoiceId = remembered.selectedInvoiceId || "";
+      selectedTenantId = remembered.invoice.tenantId;
+      draft = normalizeInvoice(remembered.invoice);
+      currentWorkflow = workflowFromInvoiceType(draft.invoiceType);
+      if (currentWorkflow === "utility") {
+        utilityPropertyId = draft.propertyId || propertyForTenant(getTenant(draft.tenantId)).id;
+      }
+      draftIsDirty = true;
+      draftEditRevision += 1;
+    } catch (error) {
+      console.warn("Unable to restore the invoice draft.", error);
+    }
+  }
+
+  function clearInvoiceDraft() {
+    draftIsDirty = false;
+    try {
+      sessionStorage.removeItem(INVOICE_DRAFT_KEY);
+    } catch (error) {
+      console.warn("Unable to clear the invoice draft.", error);
     }
   }
 
@@ -3924,15 +4274,17 @@
   }
 
   function loadState() {
+    let value = null;
     try {
-      const loadedState = stateFromStorageValue(localStorage.getItem(STORAGE_KEY));
+      value = localStorage.getItem(STORAGE_KEY);
+      const loadedState = stateFromStorageValue(value);
       loadedState.closedPeriods = readCanonicalClosedPeriods(loadedState.closedPeriods);
-      return loadedState;
+      return { state: loadedState, value };
     } catch (error) {
       console.warn("Unable to load saved Rent Ledger data.", error);
       const fallbackState = clone(defaultState);
       fallbackState.closedPeriods = readCanonicalClosedPeriods(fallbackState.closedPeriods);
-      return fallbackState;
+      return { state: fallbackState, value };
     }
   }
 
@@ -3941,6 +4293,7 @@
     const parsed = JSON.parse(stored);
     return normalizeState({
       landlord: { ...defaultState.landlord, ...(parsed.landlord || {}) },
+      properties: parsed.properties,
       tenants: Array.isArray(parsed.tenants) ? parsed.tenants : clone(defaultState.tenants),
       invoices: Array.isArray(parsed.invoices) ? parsed.invoices : [],
       closedPeriods: Array.isArray(parsed.closedPeriods) ? parsed.closedPeriods : [],
@@ -3996,19 +4349,33 @@
   }
 
   function readConsistentStateSnapshot() {
-    let lastState = null;
-    let lastToken = "";
+    let snapshot;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const tokenBefore = readStateReplacementToken();
-      const loadedState = loadState();
+      const loaded = loadState();
       const tokenAfter = readStateReplacementToken();
-      lastState = loadedState;
-      lastToken = tokenAfter;
-      if (tokenBefore === tokenAfter) {
-        return { state: loadedState, token: tokenAfter, stable: true };
-      }
+      loaded.state.auditEvents = mergeAuditEvents(loaded.state.auditEvents, readLocalEmailAudit(tokenAfter));
+      snapshot = { ...loaded, token: tokenAfter, stable: tokenBefore === tokenAfter };
+      if (snapshot.stable) return snapshot;
     }
-    return { state: lastState || loadState(), token: lastToken, stable: false };
+    return snapshot;
+  }
+
+  function ledgerDataChanged(value = localStorage.getItem(STORAGE_KEY)) {
+    if (value === observedLedgerValue) return false;
+    try {
+      const content = (raw) => {
+        if (!raw) return null;
+        const data = JSON.parse(raw);
+        delete data.auditEvents;
+        delete data.closedPeriods;
+        return JSON.stringify(data);
+      };
+      return content(value) !== content(observedLedgerValue);
+    } catch (error) {
+      console.warn("Unable to compare saved ledger data.", error);
+      return true;
+    }
   }
 
   function publishStateReplacement(reason) {
@@ -4022,7 +4389,7 @@
     externalReplacementPending = false;
   }
 
-  function reloadAfterExternalStateReplacement() {
+  function reloadAfterExternalStateReplacement(message = "Data was replaced in another tab. The current saved state was reloaded instead of overwriting it.") {
     const replacementSnapshot = readConsistentStateSnapshot();
     if (!replacementSnapshot.stable) {
       externalReplacementPending = true;
@@ -4031,6 +4398,8 @@
     }
 
     state = replacementSnapshot.state;
+    observedLedgerValue = replacementSnapshot.value;
+    clearInvoiceDraft();
     selectedTenantId = firstActiveTenantId() || state.tenants[0]?.id || "";
     selectedInvoiceId = "";
     tenantEditorId = selectedTenantId;
@@ -4042,7 +4411,7 @@
     fillLandlordForm();
     fillTenantForm(selectedTenantId);
     renderAll();
-    showToast("Data was replaced in another tab. The current saved state was reloaded instead of overwriting it.");
+    showToast(message);
     return true;
   }
 
@@ -4059,6 +4428,11 @@
       return;
     }
 
+    if (event.key === EMAIL_AUDIT_KEY && els.auditTrailList && !stateReplacementIsPending()) {
+      mergeLatestAuditEvents();
+      renderAuditTrail();
+      return;
+    }
     if (event.key !== CLOSED_PERIODS_KEY) return;
 
     try {
@@ -4115,10 +4489,6 @@
   }
 
   function saveState(reason = "Saved data", options = {}) {
-    if (!options.stateReplacement && stateReplacementIsPending()) {
-      reloadAfterExternalStateReplacement();
-      return false;
-    }
     if (!writeLocalState(reason, options)) return false;
     queueDriveSync(reason);
     return true;
@@ -4129,12 +4499,29 @@
       reloadAfterExternalStateReplacement();
       return false;
     }
-    state.closedPeriods = options.persistClosedPeriods
-      ? persistCanonicalClosedPeriods(state.closedPeriods)
-      : refreshCanonicalClosedPeriods();
-    if (!options.stateReplacement) mergeLatestAuditEvents();
-    if (options.audit !== false) recordAuditEvent(reason);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    if (!options.stateReplacement && ledgerDataChanged()) {
+      reloadAfterExternalStateReplacement("Saved records changed in another tab. Reloaded the current ledger. Review it before trying again.");
+      return false;
+    }
+
+    const previousPeriods = options.persistClosedPeriods ? localStorage.getItem(CLOSED_PERIODS_KEY) : null;
+    try {
+      state.closedPeriods = options.persistClosedPeriods
+        ? persistCanonicalClosedPeriods(state.closedPeriods)
+        : refreshCanonicalClosedPeriods();
+      if (!options.stateReplacement) mergeLatestAuditEvents();
+      if (options.audit !== false) recordAuditEvent(reason);
+      const savedValue = JSON.stringify(state);
+      localStorage.setItem(STORAGE_KEY, savedValue);
+      observedLedgerValue = savedValue;
+    } catch (error) {
+      if (options.stateReplacement) throw error;
+      if (options.persistClosedPeriods) restoreStorageValue(CLOSED_PERIODS_KEY, previousPeriods);
+      state = readConsistentStateSnapshot().state;
+      console.error("Unable to save Rent Ledger data.", error);
+      showToast("Local save failed. Check browser storage and retry.");
+      return false;
+    }
     stateWriteRevision += 1;
     if (options.stateReplacement) publishStateReplacement(reason);
     recordLocalBackup(reason, state);
@@ -4144,40 +4531,53 @@
     return true;
   }
 
+  function readLocalEmailAudit(token = readStateReplacementToken()) {
+    try {
+      const saved = JSON.parse(localStorage.getItem(EMAIL_AUDIT_KEY) || "null");
+      return saved?.token === token && Array.isArray(saved.entries) ? saved.entries : [];
+    } catch (error) {
+      console.warn("Unable to load email audit history.", error);
+      return [];
+    }
+  }
+
   function mergeLatestAuditEvents() {
     try {
       const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
-      const latestEvents = Array.isArray(stored.auditEvents) ? stored.auditEvents : [];
-      const combined = [...latestEvents, ...state.auditEvents];
-      const seenIds = new Set();
-      const seenDetails = new Set();
-      const merged = [];
-
-      combined.forEach((event) => {
-        const id = String(event?.id || "").trim();
-        const detailKey = [event?.createdAt || event?.timestamp || "", event?.type || "state", event?.message || event?.reason || ""]
-          .map((value) => String(value))
-          .join("|");
-        if (id ? seenIds.has(id) : seenDetails.has(detailKey)) return;
-        if (id) {
-          seenIds.add(id);
-        } else {
-          seenDetails.add(detailKey);
-        }
-        merged.push(event);
-      });
-
-      merged.sort((a, b) =>
-        String(b?.createdAt || b?.timestamp || "").localeCompare(String(a?.createdAt || a?.timestamp || ""))
-      );
-      state.auditEvents = normalizeAuditEvents(merged);
+      state.auditEvents = mergeAuditEvents(stored.auditEvents, readLocalEmailAudit(), state.auditEvents);
     } catch (error) {
       console.warn("Unable to merge the latest audit trail before saving.", error);
     }
   }
 
+  function mergeAuditEvents(...sources) {
+    const seenIds = new Set();
+    const seenDetails = new Set();
+    const merged = [];
+
+    for (const events of sources) {
+      if (!Array.isArray(events)) continue;
+      for (const event of events) {
+        const id = String(event?.id || "").trim();
+        const detailKey = [event?.createdAt || event?.timestamp || "", event?.type || "state", event?.message || event?.reason || ""]
+          .map((value) => String(value))
+          .join("|");
+        if (id ? seenIds.has(id) : seenDetails.has(detailKey)) continue;
+        if (id) seenIds.add(id);
+        else seenDetails.add(detailKey);
+        merged.push(event);
+      }
+    }
+
+    merged.sort((a, b) =>
+      String(b?.createdAt || b?.timestamp || "").localeCompare(String(a?.createdAt || a?.timestamp || ""))
+    );
+    return normalizeAuditEvents(merged);
+  }
+
   function exportBackup() {
     refreshCanonicalClosedPeriods();
+    mergeLatestAuditEvents();
     const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -4207,6 +4607,7 @@
         "Balance",
         "Drive PDF",
         "Updated At",
+        "Property",
       ],
     ];
     sortInvoicesByNewest(state.invoices).forEach((invoice) => {
@@ -4226,6 +4627,7 @@
         moneyCsvCell(calculateTotal(invoice)),
         invoice.drivePdfFileName || "",
         invoice.updatedAt || "",
+        invoice.propertyName || "",
       ]);
     });
     downloadTextFile(`rent-ledger-invoices-${timestampForFile(new Date())}.csv`, toCsv(rows), "text/csv");
@@ -4268,6 +4670,7 @@
   }
 
   function exportAuditCsv() {
+    mergeLatestAuditEvents();
     const rows = [["Created At", "Type", "Message", "Tenant Count", "Invoice Count"]];
     normalizeAuditEvents(state.auditEvents).forEach((event) => {
       rows.push([
@@ -4779,6 +5182,7 @@
 
   async function loadStateFromDrive() {
     saveDriveSettings(false);
+    const checkpoint = captureLedgerCheckpoint();
     if (!window.confirm("Load Rent Ledger data from Google Drive and replace this browser's local data?")) {
       return;
     }
@@ -4798,37 +5202,28 @@
           return;
         }
 
-        if (!(await importDriveStateFile(file))) {
+        if (!(await importDriveStateFile(file, driveApi, checkpoint))) {
           renderDriveStatus("Drive load stopped because newer local data was kept.");
           showToast("Google Drive load was not applied.");
           return;
         }
-        fillLandlordForm();
-        fillTenantForm(selectedTenantId);
-        renderAll();
         renderDriveStatus("Loaded from Google Drive.");
         showToast("Loaded from Google Drive.");
       } catch (error) {
         console.error(error);
-        renderDriveStatus("Drive load failed.");
-        showToast("Google Drive load failed.");
+        const message = error.message === INVALID_BACKUP_MESSAGE ? error.message : "Google Drive load failed.";
+        renderDriveStatus(message);
+        showToast(message);
       }
     };
 
     await withDriveStateLock(load);
   }
 
-  async function importDriveStateFile(file, fetchDriveState = driveApi) {
+  async function importDriveStateFile(file, fetchDriveState = driveApi, checkpoint = captureLedgerCheckpoint()) {
     const imported = await fetchDriveState(`/drive/v3/files/${encodeURIComponent(file.id)}?alt=media`);
-    refreshCanonicalClosedPeriods();
-    recordLocalBackup("Before Drive load", state);
-    state = normalizeState(imported);
-    selectedTenantId = firstActiveTenantId() || "";
-    selectedInvoiceId = "";
-    draft = createBlankInvoice(selectedTenantId);
-    cycleUtilityCalculation = normalizeUtilityCalculation(draft.utilityCalculation);
-    const stateSaved = saveState("Loaded from Google Drive", { persistClosedPeriods: true, stateReplacement: true });
-    if (!stateSaved) return false;
+    const replacement = readFullBackup(imported);
+    if (!replaceLedgerState(replacement, checkpoint, "Before Drive load", "Loaded from Google Drive")) return false;
 
     appSettings.driveStateFileId = file.id;
     appSettings.driveStateModifiedTime = file.modifiedTime || "";
@@ -4864,6 +5259,7 @@
     if (!prepareCurrentStateForDriveUpload()) return false;
     refreshCanonicalClosedPeriods();
     const uploadedStateRevision = stateWriteRevision;
+    mergeLatestAuditEvents();
     const body = JSON.stringify(state, null, 2);
     if (fileId) {
       const metadata = await getDriveFileMetadata(fileId);
@@ -4908,9 +5304,12 @@
   }
 
   function prepareCurrentStateForDriveUpload() {
-    if (!stateReplacementIsPending()) return true;
-    reloadAfterExternalStateReplacement();
-    renderDriveStatus("Drive upload stopped because data was replaced in another tab.");
+    const replaced = stateReplacementIsPending();
+    if (!replaced && !ledgerDataChanged()) return true;
+    reloadAfterExternalStateReplacement("Saved records changed in another tab. Reloaded the current ledger.");
+    renderDriveStatus(replaced
+      ? "Drive upload stopped because data was replaced in another tab."
+      : "Drive upload stopped because saved records changed in another tab.");
     return false;
   }
 
@@ -5196,6 +5595,7 @@
     doc.y = pdfSummary(doc.commands, 390, summaryY - 18, "Balance due", formatMoney(totalDue), true) - 12;
 
     const footerBlocks = [];
+    if (invoice.propertyName) footerBlocks.push({ title: "PROPERTY", body: invoice.propertyName });
     if (invoiceAllowsUtility(invoiceType) && utilityDetails.hasTotal) {
       footerBlocks.push({
         title: "UTILITY CALCULATION",
@@ -5446,6 +5846,76 @@
     return pdf;
   }
 
+  function captureLedgerCheckpoint() {
+    return {
+      data: localStorage.getItem(STORAGE_KEY),
+      periods: localStorage.getItem(CLOSED_PERIODS_KEY),
+      token: readStateReplacementToken(),
+      draftRevision: draftEditRevision,
+    };
+  }
+
+  function ledgerMatchesCheckpoint(checkpoint) {
+    return (
+      localStorage.getItem(STORAGE_KEY) === checkpoint.data &&
+      localStorage.getItem(CLOSED_PERIODS_KEY) === checkpoint.periods &&
+      readStateReplacementToken() === checkpoint.token &&
+      draftEditRevision === checkpoint.draftRevision
+    );
+  }
+
+  function replaceLedgerState(replacement, checkpoint, backupReason, reason) {
+    if (!ledgerMatchesCheckpoint(checkpoint)) return stopStaleReplacement();
+
+    const previousState = state;
+    const previousLedgerValue = observedLedgerValue;
+    const savedState = checkpoint.data ? stateFromStorageValue(checkpoint.data) : clone(defaultState);
+    savedState.closedPeriods = readCanonicalClosedPeriods(savedState.closedPeriods);
+    savedState.auditEvents = mergeAuditEvents(savedState.auditEvents, readLocalEmailAudit(checkpoint.token));
+    if (!recordLocalBackup(backupReason, savedState)) {
+      showToast("The recovery snapshot could not be saved. The ledger was kept.");
+      return false;
+    }
+
+    if (!ledgerMatchesCheckpoint(checkpoint)) return stopStaleReplacement();
+    state = replacement;
+    try {
+      if (!writeLocalState(reason, { persistClosedPeriods: true, stateReplacement: true })) {
+        state = previousState;
+        return false;
+      }
+    } catch (error) {
+      state = previousState;
+      observedLedgerValue = previousLedgerValue;
+      restoreStorageValue(STORAGE_KEY, checkpoint.data);
+      restoreStorageValue(CLOSED_PERIODS_KEY, checkpoint.periods);
+      restoreStorageValue(STATE_REPLACEMENT_KEY, checkpoint.token || null);
+      throw error;
+    }
+
+    clearInvoiceDraft();
+    selectedTenantId = firstActiveTenantId() || "";
+    selectedInvoiceId = "";
+    draft = createBlankInvoice(selectedTenantId, currentWorkflow);
+    cycleUtilityCalculation = normalizeUtilityCalculation(draft.utilityCalculation);
+    if (paymentDialogInvoiceId) closePaymentDialog();
+    fillLandlordForm();
+    fillTenantForm(selectedTenantId);
+    renderAll();
+    return true;
+  }
+
+  function stopStaleReplacement() {
+    showToast("Local data changed while the replacement was pending. Review it before trying again.");
+    return false;
+  }
+
+  function restoreStorageValue(key, previous) {
+    if (localStorage.getItem(key) === previous) return;
+    if (previous === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, previous);
+  }
+
   function importBackup(event) {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -5466,6 +5936,7 @@
             ...state,
             tenants: mergeImportedTenants(currentImportBaseTenants(), tenantImport),
           });
+          clearInvoiceDraft();
           selectedTenantId = firstActiveTenantId() || "";
           selectedInvoiceId = "";
           draft = createBlankInvoice(selectedTenantId);
@@ -5477,26 +5948,17 @@
           return;
         }
 
-        if (!window.confirm("Import this backup and replace local Rent Ledger data?")) {
-          event.target.value = "";
-          return;
-        }
+        const replacement = readFullBackup(imported);
+        const checkpoint = captureLedgerCheckpoint();
+        if (!window.confirm("Import this backup and replace local Rent Ledger data?")) return;
         await withDriveStateLock(() => {
-          refreshCanonicalClosedPeriods();
-          recordLocalBackup("Before import", state);
-          state = normalizeState(imported);
-          selectedTenantId = firstActiveTenantId() || "";
-          selectedInvoiceId = "";
-          draft = createBlankInvoice(selectedTenantId);
-          saveState("Imported backup", { persistClosedPeriods: true, stateReplacement: true });
-          fillLandlordForm();
-          fillTenantForm(selectedTenantId);
-          renderAll();
+          if (!replaceLedgerState(replacement, checkpoint, "Before import", "Imported backup")) return;
+          queueDriveSync("Imported backup");
           showToast("Backup imported.");
         });
       } catch (error) {
         console.error(error);
-        showToast("Backup import failed.");
+        showToast(error.message === INVALID_BACKUP_MESSAGE ? error.message : "Backup import failed.");
       } finally {
         event.target.value = "";
       }
@@ -5526,7 +5988,27 @@
   }
 
   function isFullStateBackup(value) {
-    return Boolean(value?.landlord || value?.invoices);
+    return Boolean(value && typeof value === "object" &&
+      (Object.hasOwn(value, "landlord") || Object.hasOwn(value, "invoices")));
+  }
+
+  function readFullBackup(value) {
+    const backup = typeof value === "string" ? JSON.parse(value) : value;
+    const isRecord = (entry) => entry && typeof entry === "object" && !Array.isArray(entry);
+    const hasId = (entry) => isRecord(entry) && typeof entry.id === "string" && entry.id.trim();
+    if (
+      !isRecord(backup) ||
+      !isRecord(backup.landlord) ||
+      !Array.isArray(backup.tenants) ||
+      !backup.tenants.every((tenant) => hasId(tenant) && typeof tenant.name === "string" && tenant.name.trim()) ||
+      !Array.isArray(backup.invoices) ||
+      !backup.invoices.every((invoice) => hasId(invoice) && typeof invoice.tenantId === "string" && invoice.tenantId.trim()) ||
+      new Set(backup.tenants.map((tenant) => tenant.id)).size !== backup.tenants.length ||
+      new Set(backup.invoices.map((invoice) => invoice.id)).size !== backup.invoices.length
+    ) {
+      throw new Error(INVALID_BACKUP_MESSAGE);
+    }
+    return normalizeState(backup);
   }
 
   function looksLikeTenantRecord(value) {
@@ -5551,7 +6033,8 @@
       phone: formatPhoneNumber(value.phone),
       rent: toNumber(value.rent),
       securityDeposit: toNumber(value.securityDeposit),
-      utilityUnits: toNumber(value.utilityUnits || value.occupancyUnits || 1),
+      utilityUnits: toNumber(value.utilityUnits ?? value.occupancyUnits ?? 1),
+      propertyId: value.propertyId || undefined,
       excludeUtilities: hasExcludeUtilities ? Boolean(value.excludeUtilities) : undefined,
       active: Object.prototype.hasOwnProperty.call(value, "active") ? Boolean(value.active) : true,
       payments,
@@ -5602,6 +6085,7 @@
           email: tenant.email || existing.email || "",
           phone: tenant.phone || formatPhoneNumber(existing.phone) || "",
           unit: tenant.unit || existing.unit || "",
+          propertyId: tenant.propertyId || existing.propertyId,
           securityDeposit: tenant.securityDeposit || existing.securityDeposit || 0,
           excludeUtilities: hasImportedUtilityExclusion ? tenant.excludeUtilities : Boolean(existing.excludeUtilities),
         };
@@ -5624,30 +6108,27 @@
     return tenant?.name === "Sample Tenant" && tenant?.email === "tenant@example.com" && toNumber(tenant?.rent) === 1450;
   }
 
-  async function restoreLatestBackup() {
-    const backups = loadLocalBackups();
-    const latest = backups[0];
-    if (!latest) {
-      showToast("No local backup is available.");
+  async function restoreSelectedBackup() {
+    const selected = loadLocalBackups().find((backup) => backup.id === els.backupSnapshot.value);
+    if (!selected) {
+      showToast("Choose a local backup to restore.");
+      renderBackupStatus();
       return;
     }
-    const label = formatDateTime(latest.timestamp);
-    if (!window.confirm(`Restore the latest local backup from ${label}?`)) return;
-    await withDriveStateLock(() => {
-      refreshCanonicalClosedPeriods();
-      recordLocalBackup("Before local restore", state);
-      state = normalizeState(latest.data);
-      selectedTenantId = firstActiveTenantId() || "";
-      selectedInvoiceId = "";
-      draft = createBlankInvoice(selectedTenantId);
-      cycleUtilityCalculation = normalizeUtilityCalculation(draft.utilityCalculation);
-      saveState("Restored local backup", { persistClosedPeriods: true, stateReplacement: true });
-      fillLandlordForm();
-      fillTenantForm(selectedTenantId);
-      renderAll();
-      setView("settings");
-      showToast("Latest local backup restored.");
-    });
+    try {
+      const replacement = readFullBackup(selected.data);
+      const checkpoint = captureLedgerCheckpoint();
+      const label = formatDateTime(selected.timestamp);
+      if (!window.confirm(`Restore "${selected.reason || "Saved"}" from ${label} and replace the local ledger?`)) return;
+      await withDriveStateLock(() => {
+        if (!replaceLedgerState(replacement, checkpoint, "Before local restore", "Restored local backup")) return;
+        queueDriveSync("Restored local backup");
+        showToast("Selected local backup restored.");
+      });
+    } catch (error) {
+      console.error(error);
+      showToast("Local backup restore failed.");
+    }
   }
 
   function loadLocalBackups() {
@@ -5666,7 +6147,7 @@
       const data = normalizeState(snapshot);
       const latestData = backups[0]?.data ? JSON.stringify(normalizeState(backups[0].data)) : "";
       const currentData = JSON.stringify(data);
-      if (latestData === currentData && backups[0]?.reason === reason) return;
+      if (latestData === currentData && backups[0]?.reason === reason) return true;
       backups.unshift({
         id: cryptoId(),
         timestamp: new Date().toISOString(),
@@ -5674,8 +6155,10 @@
         data,
       });
       localStorage.setItem(BACKUP_KEY, JSON.stringify(backups.slice(0, MAX_LOCAL_BACKUPS)));
+      return true;
     } catch (error) {
       console.warn("Unable to write Rent Ledger backup history.", error);
+      return false;
     }
   }
 
@@ -5686,31 +6169,53 @@
     els.backupLatest.textContent = backups[0]
       ? `${backups[0].reason || "Saved"} - ${formatDateTime(backups[0].timestamp)}`
       : "No backup yet";
-    if (els.restoreLatestBackup) {
-      els.restoreLatestBackup.disabled = backups.length === 0;
-    }
+    const selected = els.backupSnapshot.value;
+    els.backupSnapshot.replaceChildren(
+      new Option("Choose a local backup", ""),
+      ...backups.filter((backup) => backup.id).map((backup) => {
+        const count = backup.data.invoices?.length ?? 0;
+        return new Option(`${backup.reason || "Saved"} · ${formatDateTime(backup.timestamp)} · ${count} invoice${count === 1 ? "" : "s"}`, backup.id);
+      })
+    );
+    if (backups.some((backup) => backup.id === selected)) els.backupSnapshot.value = selected;
+    els.restoreLatestBackup.disabled = !els.backupSnapshot.value;
   }
 
   function normalizeState(value) {
     const landlord = { ...defaultState.landlord, ...(value?.landlord || {}) };
+    const properties = normalizeProperties(value?.properties);
     landlord.phone = formatPhoneNumber(landlord.phone);
     return {
       landlord,
-      tenants: Array.isArray(value?.tenants) ? value.tenants.map(normalizeTenant) : [],
+      properties,
+      tenants: Array.isArray(value?.tenants) ? value.tenants.map((tenant) => normalizeTenant(tenant, properties)) : [],
       invoices: Array.isArray(value?.invoices) ? value.invoices.map(normalizeInvoice) : [],
       closedPeriods: normalizeClosedPeriods(value?.closedPeriods),
       auditEvents: normalizeAuditEvents(value?.auditEvents),
     };
   }
 
-  function normalizeTenant(tenant) {
+  function normalizeProperties(properties) {
+    const byId = new Map();
+    if (Array.isArray(properties)) {
+      properties.forEach((property) => {
+        const id = String(property?.id || "").trim();
+        const name = String(property?.name || "").trim();
+        if (id && name && !byId.has(id)) byId.set(id, { id, name });
+      });
+    }
+    return byId.size ? [...byId.values()] : [{ ...DEFAULT_PROPERTY }];
+  }
+
+  function normalizeTenant(tenant, properties) {
     return {
       ...tenant,
+      propertyId: properties.some((property) => property.id === tenant?.propertyId) ? tenant.propertyId : properties[0].id,
       phone: formatPhoneNumber(tenant?.phone),
       active: tenant?.active === false ? false : true,
       excludeUtilities: Boolean(tenant?.excludeUtilities),
       securityDeposit: toNumber(tenant?.securityDeposit),
-      utilityUnits: toNumber(tenant?.utilityUnits || 1),
+      utilityUnits: toNumber(tenant?.utilityUnits ?? 1),
       utilities: toNumber(tenant?.utilities),
     };
   }
@@ -5793,45 +6298,21 @@
 
   function registerServiceWorker() {
     if (!("serviceWorker" in navigator) || location.protocol === "file:") return;
-    let isRefreshing = false;
-
-    navigator.serviceWorker.addEventListener("controllerchange", () => {
-      if (isRefreshing) return;
-      isRefreshing = true;
-      try {
-        if (sessionStorage.getItem(APP_REFRESH_KEY)) return;
-        sessionStorage.setItem(APP_REFRESH_KEY, "1");
-      } catch (error) {
-        console.warn("Unable to record app refresh state.", error);
-      }
-      window.location.reload();
-    });
-
     navigator.serviceWorker
       .register("sw.js", { updateViaCache: "none" })
       .then((registration) => {
-        activateWaitingServiceWorker(registration.waiting);
-        registration.update().catch((error) => {
-          console.warn("Service worker update check failed.", error);
-        });
+        const announceUpdate = () => showToast("Update ready. Save your work, then close and reopen Rent Ledger.");
+        if (registration.waiting && navigator.serviceWorker.controller) announceUpdate();
         registration.addEventListener("updatefound", () => {
-          const installingWorker = registration.installing;
-          if (!installingWorker) return;
-          installingWorker.addEventListener("statechange", () => {
-            if (installingWorker.state === "installed" && navigator.serviceWorker.controller) {
-              activateWaitingServiceWorker(installingWorker);
-            }
+          const worker = registration.installing;
+          worker?.addEventListener("statechange", () => {
+            if (worker.state === "installed" && navigator.serviceWorker.controller) announceUpdate();
           });
         });
       })
       .catch((error) => {
         console.warn("Service worker registration failed.", error);
       });
-  }
-
-  function activateWaitingServiceWorker(worker) {
-    if (!worker) return;
-    worker.postMessage({ type: "SKIP_WAITING" });
   }
 
   function nextInvoiceNumber(invoiceType = "rent", rentCycleDate = currentRentCycleDate()) {

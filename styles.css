@@ -1299,6 +1299,47 @@ button:focus-visible {
   padding-top: 16px;
 }
 
+.overview-next-action {
+  display: none;
+}
+
+.invoice-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 16px 22px 0;
+}
+
+.filter-count {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.utility-property-field {
+  max-width: 360px;
+}
+
+.property-tools > summary {
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.property-form {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.utility-batch-action {
+  padding: 0 22px 22px;
+}
+
+#tenantProfilePanel {
+  scroll-margin-top: 95px;
+}
+
 @media (max-width: 1120px) {
   .workspace,
   .overview-layout,
@@ -1314,6 +1355,8 @@ button:focus-visible {
 
 @media (max-width: 760px) {
   .topbar {
+    gap: 9px;
+    padding-block: 9px;
     grid-template-columns: 1fr;
     grid-template-areas:
       "brand"
@@ -1341,30 +1384,26 @@ button:focus-visible {
   .nav-tabs {
     grid-area: tabs;
     width: 100%;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    overflow: hidden;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 
   .nav-tab {
-    border-bottom: 1px solid var(--line);
-    padding: 0 8px;
+    padding: 4px;
+    white-space: normal;
+    line-height: 1.15;
   }
 
-  .nav-tab:nth-child(3n) {
+  .nav-tab:nth-child(-n + 4) {
+    border-bottom: 1px solid var(--line);
+  }
+
+  .nav-tab:nth-child(4),
+  .nav-tab:last-child {
     border-right: 0;
-  }
-
-  .nav-tab:nth-last-child(-n + 3) {
-    border-bottom: 1px solid var(--line);
-  }
-
-  .nav-tab:nth-child(n + 7) {
-    border-bottom: 0;
   }
 
   .nav-tab:last-child {
-    grid-column: 1 / -1;
-    border-right: 0;
+    grid-column: span 2;
   }
 
   .main {
@@ -1473,7 +1512,28 @@ button:focus-visible {
     grid-template-columns: 1fr;
   }
 
-  .overview-metrics,
+  .overview-next-action {
+    display: block;
+    margin: 14px 16px 0;
+  }
+
+  .overview-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .invoice-filters {
+    grid-template-columns: 1fr 1fr;
+    padding-inline: 16px;
+  }
+
+  .invoice-filters label:first-child {
+    grid-column: 1 / -1;
+  }
+
+  #tenantProfilePanel {
+    scroll-margin-top: 166px;
+  }
+
   .splash-meta {
     grid-template-columns: 1fr;
   }
@@ -1494,12 +1554,7 @@ button:focus-visible {
     display: none;
   }
 
-  .nav-tabs {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
   .nav-tab {
-    padding: 0 8px;
     font-size: 0.78rem;
   }
 
@@ -1520,26 +1575,21 @@ button:focus-visible {
     background: #fff;
   }
 
-  .topbar,
-  .splash-screen,
-  .editor-panel,
-  .view-invoices,
-  .panel-header,
-  .modal-backdrop,
-  .toast {
+  #app > :not(.main),
+  .main > :not(.view-invoice),
+  .view-invoice > :not(.workspace),
+  .workspace > :not(.preview-panel),
+  .preview-panel > :not(.invoice-sheet) {
     display: none !important;
   }
 
   .main,
-  .workspace {
-    display: block;
+  .workspace,
+  .preview-panel {
+    display: block !important;
+    position: static;
     padding: 0;
     margin: 0;
-  }
-
-  .preview-panel,
-  .panel {
-    display: block !important;
     border: 0;
     box-shadow: none;
     overflow: visible;
