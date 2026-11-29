@@ -412,7 +412,7 @@ async function runEmailSmokeTests() {
         await window.testLedgerStorage.clear();
         sessionStorage.clear();
         await window.testLedgerStorage.setItem("rent-ledger:v1", JSON.stringify(state));
-        await window.testLedgerStorage.setItem(
+        localStorage.setItem(
           "rent-ledger:settings:v1",
           JSON.stringify({
             emailGoogleClientId: clientId,
@@ -435,7 +435,7 @@ async function runEmailSmokeTests() {
 
     const authState = await evaluateLedger(emailPage, async () => ({
       scopes: window.__rentLedgerEmailMock.tokenRequests.map((request) => request.scope),
-      settings: window.testLedgerStorage.getItem("rent-ledger:settings:v1") || "",
+      settings: localStorage.getItem("rent-ledger:settings:v1") || "",
       storageDump: [localStorage, sessionStorage]
         .flatMap((storage) => Object.keys(storage).map((key) => storage.getItem(key) || ""))
         .join("\n"),
@@ -1212,7 +1212,7 @@ try {
     } catch (error) {
       failedImportRejected = String(error?.message || error).includes("Simulated Drive download failure");
     }
-    const settingsAfterFailure = JSON.parse(window.testLedgerStorage.getItem(settingsKey) || "{}");
+    const settingsAfterFailure = JSON.parse(localStorage.getItem(settingsKey) || "{}");
 
     const importedState = structuredClone(currentState);
     importedState.landlord = { ...importedState.landlord, name: "Drive Import Test" };
@@ -1220,7 +1220,7 @@ try {
       { id: "successful-drive-file", modifiedTime: "2026-07-19T13:00:00.000Z" },
       async () => importedState
     );
-    const settingsAfterSuccess = JSON.parse(window.testLedgerStorage.getItem(settingsKey) || "{}");
+    const settingsAfterSuccess = JSON.parse(localStorage.getItem(settingsKey) || "{}");
     const stateAfterSuccess = JSON.parse(window.testLedgerStorage.getItem(stateKey) || "{}");
     return {
       failedImportRejected,
@@ -2772,7 +2772,7 @@ try {
     () => document.getElementById("driveStatus")?.textContent?.trim() === "Google Drive connection was cancelled or failed."
   );
   const storedSettings = await evaluateLedger(page, async () => {
-    const settings = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:settings:v1"));
+    const settings = JSON.parse(localStorage.getItem("rent-ledger:settings:v1"));
     return {
       googleClientId: settings.googleClientId,
       driveAutoSync: settings.driveAutoSync,

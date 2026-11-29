@@ -36,7 +36,7 @@ async function openLedger(browser, baseUrl, appVersion, fixture, settings, viewp
   await openTestPage(page, baseUrl);
   await evaluateLedger(page, async ({ key, fixture, settings }) => {
     await window.testLedgerStorage.setItem(key, JSON.stringify(fixture));
-    if (settings) await window.testLedgerStorage.setItem("rent-ledger:settings:v1", JSON.stringify(settings));
+    if (settings) localStorage.setItem("rent-ledger:settings:v1", JSON.stringify(settings));
   }, { key: ledgerKey, fixture, settings });
   await reloadTestPage(page);
   return { context, page };

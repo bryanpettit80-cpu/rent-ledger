@@ -44,11 +44,12 @@ export async function unlockTestLedger(page, passphrase = testPassphrase) {
 
     window.testLedgerStorage = {
       getItem(key) {
-        return encryptedKeys.has(key) ? window.__rentLedgerTest.readLedgerValue(key) : localStorage.getItem(key);
+        if (!encryptedKeys.has(key)) throw new Error("Unexpected encrypted fixture key: " + key);
+        return window.__rentLedgerTest.readLedgerValue(key);
       },
       async setItem(key, value) {
-        if (encryptedKeys.has(key)) await write({ [key]: value });
-        else localStorage.setItem(key, value);
+        if (!encryptedKeys.has(key)) throw new Error("Unexpected encrypted fixture key: " + key);
+        await write({ [key]: value });
       },
       async clear() {
         localStorage.clear();
