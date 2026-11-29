@@ -4,7 +4,7 @@ Rent Ledger is a local-first static invoice PWA. Its runtime is plain HTML, CSS,
 
 ## Project map and development
 
-- Runtime files are `index.html`, `styles.css`, `app.js`, `manifest.webmanifest`, `sw.js`, and `assets/`. There is no application build or runtime npm dependency step.
+- Runtime files include `index.html`, `styles.css`, `ledger-storage.js`, `app.js`, `manifest.webmanifest`, `sw.js`, and `assets/`. There is no application build or runtime npm dependency step.
 - `README.md` documents billing rules and operator behavior; `DEPLOYMENT.md` governs hosting and origin changes. Read those sections when changing billing, storage, synchronization, or hosting.
 - Serve the checkout over HTTP for development. Windows users can use `Start-Rent-Ledger.cmd` and `Stop-Rent-Ledger.cmd`. A loopback-only test server can use `python -m http.server 4173 --bind 127.0.0.1`.
 - Use isolated browser contexts and synthetic tenant/invoice state for validation. Keep tenant records, exports, backups, tokens, and credentials out of the repository and PRs. Real Drive uploads or full-state replacements are operational actions, not routine tests.

@@ -3,16 +3,31 @@
   const CLOSED_PERIODS_KEY = "rent-ledger:closed-periods:v1";
   const STATE_REPLACEMENT_KEY = "rent-ledger:state-replacement:v1";
   const BACKUP_KEY = "rent-ledger:backups:v1";
+  const EMAIL_AUDIT_KEY = "rent-ledger:email-audit:v1";
+  const VAULT_NOTICE_KEY = "rent-ledger:encrypted-revision:v1";
+  const LEGACY_LEDGER_KEYS = [STORAGE_KEY, BACKUP_KEY, EMAIL_AUDIT_KEY, CLOSED_PERIODS_KEY, STATE_REPLACEMENT_KEY];
+  const DEFAULT_PROPERTY = { id: "default", name: "Default property" };
+  const UTILITY_INPUTS_PREFIX = "rent-ledger:utility-inputs:";
+  const UTILITY_DRAFTS_KEY = "utilityDrafts";
+  const EARLIER_RECORDS_KEY = "earlierBrowserRecords";
+  const INVALID_BACKUP_MESSAGE = "Choose a complete Rent Ledger JSON backup. Your ledger was kept.";
   const MAX_LOCAL_BACKUPS = 25;
   const MAX_AUDIT_EVENTS = 250;
-  const APP_VERSION = "rent-ledger-v40";
-  const APP_COMMIT_DATE = "July 19, 2026";
-  const APP_REFRESH_KEY = `rent-ledger:refreshed:${APP_VERSION}`;
+  const APP_VERSION = "rent-ledger-v44";
+  const APP_COMMIT_DATE = "November 29, 2026";
   const APP_SETTINGS_KEY = "rent-ledger:settings:v1";
   const SPLASH_SEEN_KEY = `rent-ledger:splash-seen:${APP_VERSION}`;
   const DEFAULT_GOOGLE_CLIENT_ID =
     "1053768686767-tjgtqui15pmh3q9blogtruftmo6lktfg.apps.googleusercontent.com";
   const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+  const EMAIL_PRODUCTION_ORIGIN = "https://rent-ledger-app.pages.dev";
+  const EMAIL_SCOPES =
+    "https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/userinfo.email";
+  const EMAIL_PURPOSES = new Set(["new_invoice", "payment_received", "payment_reminder"]);
+  const EMAIL_USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo";
+  const EMAIL_SEND_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send";
+  const EMAIL_ACCOUNT_TIMEOUT_MS = 15000;
+  const EMAIL_SEND_TIMEOUT_MS = 30000;
   const DRIVE_FOLDER_NAME = "Rent Ledger";
   const DRIVE_INVOICE_FOLDER_NAME = "Invoices";
   const DRIVE_STATE_FILE_NAME = "rent-ledger-state.json";
@@ -32,10 +47,12 @@
       paymentInstructions:
         "Please pay by check, bank transfer, or your approved online payment method. Include the invoice number with your payment.",
     },
+    properties: [DEFAULT_PROPERTY],
     tenants: [
       {
         id: cryptoId(),
         name: "Sample Tenant",
+        propertyId: DEFAULT_PROPERTY.id,
         unit: "Unit A",
         address: "456 Tenant Avenue\nVirginia Beach, VA 23451",
         email: "tenant@example.com",
@@ -52,44 +69,242 @@
   };
 
   let state;
+  let vault;
+  let vaultSnapshot = { revision: 0, values: {} };
+  let localWrite = Promise.resolve();
+  let observedLedgerValue = null;
   let observedStateReplacementToken = "";
   let externalReplacementPending = false;
   let stateWriteRevision = 0;
   let draftEditRevision = 0;
-  window.addEventListener("storage", handleStorageChange);
-  const initialStateSnapshot = readConsistentStateSnapshot();
-  state = initialStateSnapshot.state;
-  observedStateReplacementToken = initialStateSnapshot.token;
-  externalReplacementPending = !initialStateSnapshot.stable;
-  let appSettings = loadAppSettings();
-  let selectedTenantId = firstActiveTenantId() || state.tenants[0]?.id || "";
+  let draftIsDirty = false;
+  let activeViewName = "overview";
+  let appSettings;
+  let selectedTenantId;
   let selectedInvoiceId = "";
-  let tenantEditorId = selectedTenantId;
-  let draft = createBlankInvoice(selectedTenantId);
-  let cycleUtilityCalculation = normalizeUtilityCalculation(draft.utilityCalculation);
-  let currentWorkflow = workflowFromInvoiceType(draft.invoiceType);
+  let tenantEditorId;
+  let draft;
+  let utilityPropertyId;
+  let utilityInputKey = "";
+  const utilityInputs = new Map();
+  const pendingUtilityInputs = new Map();
+  let utilitySaveTimer = 0;
+  let utilityWrite = Promise.resolve(true);
+  let cycleUtilityCalculation;
+  let currentWorkflow;
   let paymentDialogInvoiceId = "";
+  let paymentDialogReturnFocus = null;
   let toastTimer = 0;
   let driveAccessToken = "";
   let driveTokenClient = null;
+  let emailAccessToken = "";
+  let emailTokenClient = null;
+  let emailAccountEmail = "";
+  let emailSendInFlight = false;
+  let emailDialogState = null;
   let driveSyncTimer = 0;
   let googleIdentityLoadPromise = null;
   let draftRenderFrame = 0;
 
   const els = {};
 
-  document.addEventListener("DOMContentLoaded", init);
+  document.addEventListener("DOMContentLoaded", openLedgerScreen);
 
-  function init() {
+  function readLegacyLedger() {
+    return Object.fromEntries(LEGACY_LEDGER_KEYS.flatMap((key) => {
+      const value = localStorage.getItem(key);
+      return value === null ? [] : [[key, value]];
+    }));
+  }
+
+  async function openLedgerScreen() {
+    const form = document.getElementById("ledgerUnlockForm");
+    const help = document.getElementById("ledgerLockHelp");
+    const status = document.getElementById("ledgerLockStatus");
+    const password = document.getElementById("ledgerPassphrase");
+    const confirmPassword = document.getElementById("ledgerConfirmPassphrase");
+    const confirmField = document.getElementById("ledgerConfirmField");
+    const unlock = document.getElementById("ledgerUnlock");
+    const legacyExport = document.getElementById("ledgerLegacyExport");
+    const legacyArchiveExport = document.getElementById("ledgerLegacyArchiveExport");
+    try {
+      const legacy = readLegacyLedger();
+      legacyExport.hidden = legacy[STORAGE_KEY] === undefined;
+      legacyArchiveExport.hidden = Object.keys(legacy).length === 0;
+      legacyExport.addEventListener("click", exportLegacyLedger);
+      legacyArchiveExport.addEventListener("click", () => downloadEarlierRecords([readLegacyLedger()]));
+      if (!isSecureContext || !crypto.subtle || !window.indexedDB) {
+        status.textContent = "Open Rent Ledger over HTTPS or on desktop localhost to use encrypted browser storage.";
+        return;
+      }
+
+      vault = await RentLedgerVault.open();
+      let creating = !(await vault.exists());
+      function showForm() {
+        form.hidden = false;
+        confirmField.hidden = !creating;
+        confirmPassword.required = creating;
+        password.autocomplete = creating ? "new-password" : "current-password";
+        unlock.textContent = creating ? "Protect and open ledger" : "Unlock ledger";
+        help.textContent = creating
+          ? "Choose a passphrase of at least 12 characters. Keep it somewhere safe so you can open this browser’s ledger again."
+          : "Enter the passphrase for the ledger saved in this browser.";
+      }
+      showForm();
+      status.textContent = creating && !legacyArchiveExport.hidden
+        ? "Close any older Rent Ledger tabs. Existing records will migrate when you set the passphrase."
+        : "";
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (unlock.disabled) return;
+        const passphrase = password.value;
+        if (creating && (passphrase.trim().length < 12 || passphrase !== confirmPassword.value)) {
+          status.textContent = "Use at least 12 characters and enter the same passphrase twice.";
+          return;
+        }
+        unlock.disabled = true;
+        status.textContent = creating ? "Protecting browser records…" : "Unlocking ledger…";
+        try {
+          const legacy = readLegacyLedger();
+          const utilityDrafts = readLegacyUtilityInputs();
+          const snapshot = await withVaultWrite(async () => {
+            if (creating) {
+              const initialValues = addLegacyUtilityInputs(initialLedgerValues(legacy), utilityDrafts);
+              return vault.create(passphrase, initialValues);
+            }
+            const base = await vault.unlock(passphrase);
+            const values = addLegacyUtilityInputs(archiveEarlierRecords(base.values, legacy), utilityDrafts);
+            if (values === base.values) return base;
+            await commitVault(base, values);
+            const verified = await vault.read();
+            if (JSON.stringify(verified.values) !== JSON.stringify(values)) {
+              throw new Error("Earlier browser records could not be verified.");
+            }
+            return verified;
+          });
+          const preliminaryState = readSavedLedger(snapshot);
+          const currentLegacy = readLegacyLedger();
+          const verifiedLegacy = containsEarlierRecords(snapshot.values, currentLegacy);
+          if (verifiedLegacy) {
+            Object.keys(currentLegacy).forEach((key) => localStorage.removeItem(key));
+          }
+          for (const [key, raw] of Object.entries(utilityDrafts)) {
+            if (sessionStorage.getItem(key) === raw) sessionStorage.removeItem(key);
+          }
+          sessionStorage.removeItem("rent-ledger:invoice-draft:v1");
+          vaultSnapshot = snapshot;
+          password.value = "";
+          confirmPassword.value = "";
+          init(preliminaryState);
+          if (!verifiedLegacy) {
+            showToast("An older tab saved another copy. Close older tabs, then lock and unlock to protect it.");
+          } else if (earlierBrowserRecords(snapshot.values).length) {
+            showToast("Earlier browser records are available in Settings under JSON Backup.");
+          }
+        } catch (error) {
+          if (error.name === "LedgerConflictError") {
+            creating = false;
+            showForm();
+            status.textContent = "A ledger was protected in another tab. Unlock it here.";
+          } else {
+            status.textContent = creating
+              ? "The ledger could not be protected. Earlier browser records were kept."
+              : "Unable to unlock the ledger. Check the passphrase and try again.";
+          }
+          unlock.disabled = false;
+        }
+      });
+      password.focus();
+    } catch (error) {
+      status.textContent = "Rent Ledger could not open browser storage. Earlier records are still available for export if present.";
+    }
+  }
+
+  function initialLedgerValues(legacy) {
+    try {
+      readSavedLedger({ values: legacy });
+      return legacy;
+    } catch (error) {
+      const values = { ...legacy };
+      delete values[STORAGE_KEY];
+      return archiveEarlierRecords(values, legacy);
+    }
+  }
+
+  function earlierBrowserRecords(values = vaultSnapshot.values) {
+    return JSON.parse(ledgerValue(EARLIER_RECORDS_KEY, values) || "[]");
+  }
+
+  function containsEarlierRecords(values, legacy) {
+    const entries = Object.entries(legacy);
+    const matches = (copy) => entries.every(([key, raw]) => copy[key] === raw);
+    return matches(values) || earlierBrowserRecords(values).some(matches);
+  }
+
+  function archiveEarlierRecords(values, legacy) {
+    if (containsEarlierRecords(values, legacy)) return values;
+    return { ...values, [EARLIER_RECORDS_KEY]: JSON.stringify([...earlierBrowserRecords(values), legacy]) };
+  }
+
+  function readLegacyUtilityInputs() {
+    return Object.fromEntries(Object.keys(sessionStorage)
+      .filter((key) => key.startsWith(UTILITY_INPUTS_PREFIX))
+      .map((key) => [key, sessionStorage.getItem(key)]));
+  }
+
+  function addLegacyUtilityInputs(values, copies) {
+    if (!Object.keys(copies).length) return values;
+    const drafts = savedUtilityInputs(values);
+    const unreadable = {};
+    for (const [key, raw] of Object.entries(copies)) {
+      try {
+        drafts[key] = normalizeUtilityCalculation(JSON.parse(raw));
+      } catch (error) {
+        unreadable[key] = raw;
+      }
+    }
+    return archiveEarlierRecords({ ...values, [UTILITY_DRAFTS_KEY]: JSON.stringify(drafts) }, unreadable);
+  }
+
+  function downloadEarlierRecords(records) {
+    downloadTextFile(`rent-ledger-earlier-records-${timestampForFile(new Date())}.json`, JSON.stringify(records, null, 2), "application/json");
+  }
+
+  function exportLegacyLedger() {
+    const values = readLegacyLedger();
+    try {
+      const ledger = readSavedLedger({ values }).state;
+      downloadTextFile(`rent-ledger-earlier-${timestampForFile(new Date())}.json`, JSON.stringify(ledger, null, 2), "application/json");
+    } catch (error) {
+      downloadEarlierRecords([values]);
+      document.getElementById("ledgerLockStatus").textContent = "The earlier ledger is unreadable. Its original records were exported.";
+    }
+  }
+
+  function init(initial) {
+    state = initial.state;
+    observedLedgerValue = initial.value;
+    observedStateReplacementToken = initial.token;
+    appSettings = loadAppSettings();
+    selectedTenantId = firstActiveTenantId() || state.tenants[0]?.id || "";
+    tenantEditorId = selectedTenantId;
+    draft = createBlankInvoice(selectedTenantId);
+    utilityPropertyId = state.properties[0].id;
+    cycleUtilityCalculation = normalizeUtilityCalculation(draft.utilityCalculation);
+    currentWorkflow = workflowFromInvoiceType(draft.invoiceType);
+    window.addEventListener("storage", handleStorageChange);
     bindElements();
     bindEvents();
     fillLandlordForm();
     fillDriveSettingsForm();
+    fillEmailSettingsForm();
     fillTenantForm(selectedTenantId);
     renderAll();
     registerServiceWorker();
     setInitialView();
     renderSplash();
+    document.getElementById("ledgerLock").hidden = true;
+    document.getElementById("app").hidden = false;
   }
 
   function bindElements() {
@@ -123,6 +338,7 @@
       "securityDepositBatchList",
       "createAllSecurityDepositInvoices",
       "utilityBatchPanel",
+      "utilityProperty",
       "utilityBatchHeading",
       "utilityBatchCopy",
       "cycleUtilityMethod",
@@ -141,10 +357,15 @@
       "totalDue",
       "invoicePreview",
       "invoiceHistory",
+      "invoiceSearch",
+      "invoicePeriodFilter",
+      "invoiceStatusFilter",
+      "invoiceFilterCount",
       "invoiceStatus",
       "invoiceHeading",
       "overviewCycleLabel",
       "overviewCycleStatus",
+      "overviewNextAction",
       "cycleExpectedRent",
       "cycleRentInvoiced",
       "cycleUtilityInvoiced",
@@ -180,8 +401,13 @@
       "deleteTenant",
       "tenantForm",
       "tenantFormHeading",
+      "tenantProfilePanel",
       "tenantId",
       "tenantName",
+      "tenantProperty",
+      "propertyForm",
+      "propertyEditor",
+      "propertyName",
       "tenantUnit",
       "tenantAddress",
       "tenantEmail",
@@ -208,9 +434,12 @@
       "metricPaid",
       "toast",
       "exportBackupSettings",
+      "importBackupButton",
       "importBackup",
       "backupCount",
       "backupLatest",
+      "backupSnapshot",
+      "exportEarlierRecords",
       "restoreLatestBackup",
       "exportInvoiceCsv",
       "exportTenantStatementCsv",
@@ -220,11 +449,14 @@
       "closedPeriodList",
       "auditTrailList",
       "googleClientId",
+      "emailGoogleClientId",
       "driveAutoSync",
       "driveStatus",
       "connectDrive",
       "loadDriveState",
       "saveDriveState",
+      "connectEmail",
+      "emailStatus",
       "splashScreen",
       "splashVersion",
       "splashCommitDate",
@@ -237,12 +469,32 @@
       "partialPaymentFields",
       "partialPaymentAmount",
       "paymentPartialSave",
+      "emailDialog",
+      "emailDialogTitle",
+      "emailPurpose",
+      "emailFrom",
+      "emailAccount",
+      "emailTo",
+      "emailSubject",
+      "emailBody",
+      "emailAttachmentRow",
+      "emailAttachmentName",
+      "emailDialogStatus",
+      "emailCopy",
+      "emailCancel",
+      "emailSend",
     ].forEach((id) => {
       els[id] = document.getElementById(id);
     });
   }
 
   function bindEvents() {
+    document.getElementById("lockLedger").addEventListener("click", async () => {
+      if (!confirmDiscardInvoiceDraft()) return;
+      if (!await flushUtilityInputs()) return;
+      clearInvoiceDraft();
+      window.location.reload();
+    });
     document.querySelectorAll(".nav-tab").forEach((button) => {
       button.addEventListener("click", () => setView(button.dataset.view));
     });
@@ -253,6 +505,7 @@
     els.startUtilityWorkflow.addEventListener("click", () => setView("utility"));
     els.startSecurityDepositWorkflow.addEventListener("click", () => setView("security"));
     els.reviewInvoicesWorkflow.addEventListener("click", () => setView("invoices"));
+    els.overviewNextAction.addEventListener("click", () => setView(els.overviewNextAction.dataset.view));
     if (els.billingHealthList) els.billingHealthList.addEventListener("click", handleOperationsActionClick);
     if (els.billingActionList) els.billingActionList.addEventListener("click", handleOperationsActionClick);
     if (els.delinquencyList) els.delinquencyList.addEventListener("click", handleOperationsActionClick);
@@ -264,6 +517,15 @@
     els.paymentCancel.addEventListener("click", closePaymentDialog);
     els.paymentDialog.addEventListener("click", (event) => {
       if (event.target === els.paymentDialog) closePaymentDialog();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (!paymentDialogInvoiceId || event.defaultPrevented) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closePaymentDialog();
+      } else {
+        trapDialogTab(event, els.paymentDialog);
+      }
     });
 
     els.tenantSelect.addEventListener("change", () => {
@@ -318,6 +580,7 @@
     });
     if (els.batchUtilityInvoices) els.batchUtilityInvoices.addEventListener("click", batchCreateUtilityInvoices);
     els.createAllUtilityInvoices.addEventListener("click", batchCreateUtilityInvoices);
+    els.utilityProperty.addEventListener("change", changeUtilityProperty);
     [
       els.cycleUtilityMethod,
       els.cycleUtilityTotalUnits,
@@ -327,10 +590,8 @@
       els.cycleUtilityOther,
     ].forEach((input) => {
       input.addEventListener("input", () => {
-        cycleUtilityCalculation = readCycleUtilityCalculation();
-        draft.utilityCalculation = utilityCalculationForTenant(getTenant(draft.tenantId), cycleUtilityCalculation);
-        fillUtilityCalculationForm(draft.utilityCalculation);
-        markDirty();
+        captureUtilityInputs();
+        applyUtilityInputsToNewDraft();
         scheduleDraftRender({
           includeUtility: true,
           includeWorkflowPanels: true,
@@ -384,15 +645,16 @@
       renderDraftNow();
     });
 
+    els.propertyForm.addEventListener("submit", saveProperty);
+    els.propertyEditor.addEventListener("change", () => {
+      els.propertyName.value = state.properties.find((property) => property.id === els.propertyEditor.value)?.name || "";
+      els.propertyName.focus();
+    });
     els.tenantForm.addEventListener("submit", saveTenant);
     els.tenantPhone.addEventListener("blur", () => {
       els.tenantPhone.value = formatPhoneNumber(els.tenantPhone.value);
     });
-    els.addTenant.addEventListener("click", () => {
-      tenantEditorId = "";
-      fillTenantForm("");
-      setView("tenants");
-    });
+    els.addTenant.addEventListener("click", () => openTenantEditor(""));
     els.deleteTenant.addEventListener("click", deleteTenant);
     els.resetTenantForm.addEventListener("click", () => fillTenantForm(tenantEditorId));
     els.tenantList.addEventListener("click", handleTenantListClick);
@@ -406,16 +668,41 @@
     els.connectDrive.addEventListener("click", connectDrive);
     els.loadDriveState.addEventListener("click", loadStateFromDrive);
     els.saveDriveState.addEventListener("click", () => saveStateToDrive("Manual upload", { allowConflictConfirmation: true }));
+    if (els.emailGoogleClientId) {
+      els.emailGoogleClientId.addEventListener("input", () => renderEmailStatus());
+      els.emailGoogleClientId.addEventListener("change", () => saveEmailSettings(false));
+    }
+    if (els.connectEmail) els.connectEmail.addEventListener("click", connectEmail);
+    if (els.emailPurpose) els.emailPurpose.addEventListener("change", refreshEmailDraftForPurpose);
+    if (els.emailCopy) els.emailCopy.addEventListener("click", copyReviewedEmail);
+    if (els.emailCancel) els.emailCancel.addEventListener("click", closeEmailDialog);
+    if (els.emailSend) els.emailSend.addEventListener("click", sendInvoiceEmail);
+    if (els.emailDialog) {
+      els.emailDialog.addEventListener("click", (event) => {
+        if (event.target === els.emailDialog && !emailSendInFlight) closeEmailDialog();
+      });
+    }
+    document.addEventListener("keydown", handleEmailDialogKeydown);
 
     document.getElementById("invoiceForm").addEventListener("submit", saveInvoice);
     els.printInvoice.addEventListener("click", () => window.print());
     els.togglePreview.addEventListener("click", togglePreview);
     els.clearPaid.addEventListener("click", clearPaidInvoices);
+    els.invoiceSearch.addEventListener("input", renderInvoiceHistory);
+    els.invoicePeriodFilter.addEventListener("change", renderInvoiceHistory);
+    els.invoiceStatusFilter.addEventListener("change", renderInvoiceHistory);
     els.invoiceHistory.addEventListener("click", handleInvoiceHistoryClick);
     els.overviewInvoiceList.addEventListener("click", handleInvoiceHistoryClick);
     if (els.exportBackupSettings) els.exportBackupSettings.addEventListener("click", exportBackup);
+    if (els.importBackupButton && els.importBackup) {
+      els.importBackupButton.addEventListener("click", () => els.importBackup.click());
+    }
     if (els.importBackup) els.importBackup.addEventListener("change", importBackup);
-    if (els.restoreLatestBackup) els.restoreLatestBackup.addEventListener("click", restoreLatestBackup);
+    els.exportEarlierRecords.addEventListener("click", () => downloadEarlierRecords(earlierBrowserRecords()));
+    els.backupSnapshot.addEventListener("change", () => {
+      els.restoreLatestBackup.disabled = !els.backupSnapshot.value;
+    });
+    els.restoreLatestBackup.addEventListener("click", restoreSelectedBackup);
     if (els.exportInvoiceCsv) els.exportInvoiceCsv.addEventListener("click", exportInvoiceCsv);
     if (els.exportTenantStatementCsv) els.exportTenantStatementCsv.addEventListener("click", exportTenantStatementCsv);
     if (els.exportAuditCsv) els.exportAuditCsv.addEventListener("click", exportAuditCsv);
@@ -477,15 +764,19 @@
 
   function setInitialView() {
     const requestedView = normalizeViewName(window.location.hash.replace("#", ""));
-    setView(requestedView || "overview", { replaceHash: false, preserveDraft: true });
+    setView(requestedView, { replaceHash: false, preserveDraft: true });
   }
 
   function setView(viewName, options = {}) {
     const nextView = normalizeViewName(viewName);
     const workflowType = invoiceWorkflowFromView(nextView);
-    if (workflowType) {
-      setInvoiceWorkflow(workflowType, options);
+    if (workflowType && !setInvoiceWorkflow(workflowType, options)) {
+      if (window.location.hash !== `#${activeViewName}`) {
+        window.history.replaceState(null, "", `#${activeViewName}`);
+      }
+      return false;
     }
+    activeViewName = nextView;
     const activeViewId = workflowType ? "view-invoice" : `view-${nextView}`;
     document.querySelectorAll(".nav-tab").forEach((button) => {
       button.classList.toggle("is-active", button.dataset.view === nextView);
@@ -501,6 +792,7 @@
     }
     if (nextView === "overview") renderOverview(summary);
     window.scrollTo({ top: 0, behavior: options.instant ? "auto" : "smooth" });
+    return true;
   }
 
   function normalizeViewName(viewName) {
@@ -518,7 +810,6 @@
 
   function setInvoiceWorkflow(invoiceType, options = {}) {
     const nextType = workflowFromInvoiceType(invoiceType);
-    currentWorkflow = nextType;
     const draftType = normalizeInvoiceType(draft.invoiceType);
     const preserveLoadedDraft =
       options.preserveDraft === true &&
@@ -526,9 +817,9 @@
       workflowFromInvoiceType(draftType) === nextType;
 
     if (!preserveLoadedDraft && draftType !== nextType) {
-      startNewInvoice(nextType, { silent: true });
-      return;
+      return startNewInvoice(nextType, { silent: true });
     }
+    currentWorkflow = nextType;
     if (!preserveLoadedDraft) draft.invoiceType = nextType;
     if (!selectedInvoiceId) {
       applyTenantDefaultsToDraft(draft.tenantId || selectedTenantId, { force: false });
@@ -536,6 +827,7 @@
     renderInvoiceEditor();
     renderInvoicePreview();
     renderWorkflowPanels();
+    return true;
   }
 
   function renderSplash() {
@@ -642,6 +934,7 @@
   }
 
   function invoiceStatusLabel() {
+    if (draftIsDirty) return selectedInvoiceId ? "Unsaved changes" : "Draft";
     if (draft.status === "partial") return "Partially paid";
     if (draft.status === "paid") return "Paid";
     if (selectedInvoiceId && invoiceSavedToDrive(draft)) return "Saved to Drive";
@@ -753,6 +1046,7 @@
           ${docFact("Issue date", formatDate(invoice.issueDate))}
           ${docFact("Due date", formatDate(invoice.dueDate))}
           ${docFact("Billing period", invoice.billingPeriod)}
+          ${invoice.propertyName ? docFact("Property", invoice.propertyName) : ""}
           ${docFact("Invoice type", invoiceTypeLabel(invoiceType))}
           ${docFact("Status", invoiceStatusText(invoice))}
         </div>
@@ -850,10 +1144,12 @@
       els.utilityBatchSummary.textContent = "";
       return;
     }
-    const remaining = summary.missingUtilities.length;
+    const missing = utilityTenantsForProperty(summary.missingUtilities).length;
+    const hasAllocation = cycleUtilityCalculation.totalUnits > 0 && utilityCalculationDetails(cycleUtilityCalculation).hasTotal;
+    const remaining = hasAllocation ? utilityTenantsReadyToBill(summary).length : missing;
     els.utilityBatchSummary.textContent = remaining
       ? `${remaining} utility-billable tenant${remaining === 1 ? "" : "s"} still need ${summary.utilityPeriod} invoices.`
-      : `${summary.utilityPeriod} utility invoices are complete.`;
+      : `No remaining utility charges for ${selectedUtilityProperty().name} in ${summary.utilityPeriod}.`;
   }
 
   function applyUtilityCharge() {
@@ -883,9 +1179,7 @@
   }
 
   async function batchCreateUtilityInvoices() {
-    cycleUtilityCalculation = readCycleUtilityCalculation();
-    draft.utilityCalculation = utilityCalculationForTenant(getTenant(draft.tenantId), cycleUtilityCalculation);
-    fillUtilityCalculationForm(draft.utilityCalculation);
+    captureUtilityInputs();
     if (!invoiceAllowsUtility(draft.invoiceType)) {
       showToast("Open the utility workflow first.");
       return;
@@ -899,16 +1193,20 @@
     }
 
     const summary = currentCycleSummary();
-    const tenants = summary.missingUtilities;
+    const property = selectedUtilityProperty();
+    const tenants = utilityTenantsReadyToBill(summary);
     if (!tenants.length) {
-      showToast(`${summary.utilityPeriod} utility invoices are already complete.`);
+      showToast(`No remaining positive utility charges for ${property.name} in ${summary.utilityPeriod}.`);
       return;
     }
 
-    const confirmed = window.confirm(
-      `Create ${tenants.length} utility invoice${tenants.length === 1 ? "" : "s"} for ${summary.utilityPeriod}?`
+    const amountToBill = tenants.reduce((total, tenant) =>
+      total + utilityCalculationDetails(utilityCalculationForTenant(tenant, baseCalculation)).share, 0
     );
-    if (!confirmed) return;
+    const confirmed = window.confirm(
+      `Create ${tenants.length} utility invoice${tenants.length === 1 ? "" : "s"} for ${property.name} in ${summary.utilityPeriod}, totaling ${formatMoney(amountToBill)}?`
+    );
+    if (!confirmed || !confirmDiscardInvoiceDraft()) return;
 
     const createdInvoices = tenants
       .map((tenant) => createUtilityInvoiceForTenant(tenant.id, baseCalculation, summary))
@@ -953,17 +1251,47 @@
   }
 
   function renderInvoiceHistory() {
-    if (!state.invoices.length) {
-      els.invoiceHistory.innerHTML = `<div class="empty-state">No saved invoices yet.</div>`;
-      return;
+    const invoices = sortInvoicesByNewest(state.invoices);
+    const periods = new Map();
+    for (const invoice of invoices) {
+      const key = normalizeCycleLabel(invoice.billingPeriod);
+      if (key && !periods.has(key)) periods.set(key, invoice.billingPeriod);
     }
 
-    els.invoiceHistory.innerHTML = sortInvoicesByNewest(state.invoices)
+    const selectedPeriod = els.invoicePeriodFilter.value;
+    els.invoicePeriodFilter.replaceChildren(
+      new Option("All periods", ""),
+      ...[...periods].map(([key, label]) => new Option(label, key))
+    );
+    if (periods.has(selectedPeriod)) els.invoicePeriodFilter.value = selectedPeriod;
+
+    const periodFilter = els.invoicePeriodFilter.value;
+    const statusFilter = els.invoiceStatusFilter.value;
+    const searchTerms = els.invoiceSearch.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    const matching = invoices.filter((invoice) => {
+      if (periodFilter && !sameCycle(invoice.billingPeriod, periodFilter)) return false;
+      if (statusFilter && normalizeInvoiceStatus(invoice.status) !== statusFilter) return false;
+      if (!searchTerms.length) return true;
+      const tenant = getTenant(invoice.tenantId);
+      const searchText = [tenant?.name, tenant?.unit, invoice.propertyName, invoice.invoiceNumber]
+        .filter(Boolean).join(" ").toLowerCase();
+      return searchTerms.every((term) => searchText.includes(term));
+    });
+
+    els.invoiceFilterCount.textContent = `${matching.length} of ${invoices.length} invoices`;
+    if (!matching.length) {
+      const message = invoices.length ? "No invoices match these filters." : "No saved invoices yet.";
+      els.invoiceHistory.innerHTML = `<div class="empty-state">${message}</div>`;
+      return;
+    }
+    els.invoiceHistory.innerHTML = matching
       .map((invoice) => renderInvoiceCard(invoice, { showBillingPeriod: true, allowDelete: true }))
       .join("");
   }
 
   function renderTenants() {
+    renderPropertySelect(els.propertyEditor, els.propertyEditor.value, { addOption: true });
+    renderPropertySelect(els.tenantProperty, els.tenantProperty.value);
     const activeTenants = getActiveTenants();
     const inactiveTenants = getInactiveTenants();
     els.activeTenantCount.textContent = String(activeTenants.length);
@@ -982,7 +1310,7 @@
         <article class="tenant-card${inactive ? " is-inactive" : ""}">
           <div>
             <h3>${escapeHtml(tenant.name)}</h3>
-            <p>${escapeHtml(tenant.unit || "No unit")} &middot; ${formatMoney(tenant.rent || 0)} rent &middot; ${formatMoney(
+            <p>${escapeHtml(propertyForTenant(tenant).name)} &middot; ${escapeHtml(tenant.unit || "No unit")} &middot; ${formatMoney(tenant.rent || 0)} rent &middot; ${formatMoney(
       tenant.securityDeposit || 0
     )} deposit${
       inactive ? " &middot; Inactive" : ""
@@ -1011,14 +1339,14 @@
     const deactivateButton = event.target.closest("[data-deactivate-tenant]");
 
     if (editButton) {
-      tenantEditorId = editButton.dataset.editTenant;
-      fillTenantForm(tenantEditorId);
+      openTenantEditor(editButton.dataset.editTenant);
       return;
     }
 
     if (invoiceButton) {
+      if (!confirmDiscardInvoiceDraft()) return;
       selectedTenantId = invoiceButton.dataset.createTenantInvoice;
-      startNewInvoice("rent");
+      startNewInvoice("rent", { discardConfirmed: true });
       setView("rent", { preserveDraft: true });
       return;
     }
@@ -1033,7 +1361,7 @@
     }
   }
 
-  function setTenantActive(id, active) {
+  async function setTenantActive(id, active) {
     const tenant = state.tenants.find((item) => item.id === id);
     if (!tenant) return;
     tenant.active = active;
@@ -1042,7 +1370,7 @@
       draft = createBlankInvoice(selectedTenantId);
     }
     if (tenantEditorId === id) fillTenantForm(id);
-    if (!saveState(active ? "Activated tenant" : "Deactivated tenant")) return;
+    if (!await saveState(active ? "Activated tenant" : "Deactivated tenant")) return;
     renderAll();
     showToast(`${tenant.name} marked ${active ? "active" : "inactive"}.`);
   }
@@ -1055,16 +1383,65 @@
     return getActiveTenants().filter(isUtilityBillableTenant);
   }
 
+  function propertyForTenant(tenant) {
+    return state.properties.find((property) => property.id === tenant?.propertyId) || state.properties[0];
+  }
+
+  function selectedUtilityProperty() {
+    return state.properties.find((property) => property.id === utilityPropertyId) || state.properties[0];
+  }
+
+  function utilityTenantsForProperty(tenants = getUtilityBillableTenants()) {
+    const property = selectedUtilityProperty();
+    return tenants.filter((tenant) => propertyForTenant(tenant).id === property.id);
+  }
+
+  function utilityTenantsReadyToBill(summary) {
+    return utilityTenantsForProperty(summary.missingUtilities).filter((tenant) =>
+      utilityCalculationDetails(utilityCalculationForTenant(tenant, cycleUtilityCalculation)).share > 0
+    );
+  }
+
+  function renderPropertySelect(select, selected, { addOption = false } = {}) {
+    const options = state.properties.map((property) => new Option(property.name, property.id));
+    if (addOption) options.unshift(new Option("Add a property", ""));
+    select.replaceChildren(...options);
+    if (options.some((option) => option.value === selected)) select.value = selected;
+  }
+
+  async function saveProperty(event) {
+    event.preventDefault();
+    const name = els.propertyName.value.trim();
+    if (!name) return;
+    const id = els.propertyEditor.value;
+    if (state.properties.some((property) => property.id !== id && property.name.toLowerCase() === name.toLowerCase())) {
+      els.propertyName.setCustomValidity("A property already uses this name.");
+      els.propertyName.reportValidity();
+      els.propertyName.setCustomValidity("");
+      return;
+    }
+    const existing = state.properties.find((property) => property.id === id);
+    const property = existing || { id: cryptoId(), name };
+    if (existing) existing.name = name;
+    else state.properties.push(property);
+    if (!await saveState(existing ? "Renamed property" : "Added property")) return;
+    renderAll();
+    els.propertyEditor.value = property.id;
+    els.propertyName.value = property.name;
+    if (!els.tenantId.value) els.tenantProperty.value = property.id;
+    showToast("Property saved.");
+  }
+
   function getSecurityDepositTenants() {
     return getActiveTenants().filter((tenant) => toNumber(tenant.securityDeposit) > 0);
   }
 
   function isUtilityBillableTenant(tenant) {
-    return tenant?.active !== false && !tenant.excludeUtilities;
+    return Boolean(tenant && tenant.active !== false && !tenant.excludeUtilities);
   }
 
   function selectableTenantsForCurrentWorkflow() {
-    if (currentWorkflow === "utility") return getUtilityBillableTenants();
+    if (currentWorkflow === "utility") return utilityTenantsForProperty();
     if (currentWorkflow === "security") return getSecurityDepositTenants();
     return getActiveTenants();
   }
@@ -1078,7 +1455,7 @@
   }
 
   function firstUtilityBillableTenantId() {
-    return getUtilityBillableTenants()[0]?.id || "";
+    return utilityTenantsForProperty()[0]?.id || "";
   }
 
   function firstSecurityDepositTenantId() {
@@ -1119,6 +1496,8 @@
     if (currentWorkflow === "rent") {
       renderRentBatchPanel(summary);
     } else if (currentWorkflow === "utility") {
+      loadUtilityInputs(summary.utilityPeriod);
+      renderPropertySelect(els.utilityProperty, utilityPropertyId);
       if (refillCycleUtilityForm) fillCycleUtilityCalculationForm(cycleUtilityCalculation);
       renderUtilityBatchPanel(summary);
     } else {
@@ -1191,19 +1570,19 @@
 
   function renderUtilityBatchPanel(summary = currentCycleSummary()) {
     const details = utilityCalculationDetails(cycleUtilityCalculation);
-    els.utilityBatchHeading.textContent = `${summary.utilityPeriod} Utilities`;
+    els.utilityBatchHeading.textContent = `${selectedUtilityProperty().name} · ${summary.utilityPeriod} utilities`;
     els.utilityBatchCopy.textContent = `Rent cycle due ${formatDate(summary.dueDate)}. ${
       details.hasTotal ? `Total utility bills: ${formatMoney(details.totalCharges)}.` : "Enter utility bills to calculate tenant shares."
     }`;
     els.createAllUtilityInvoices.disabled =
-      summary.missingUtilities.length === 0 || !details.hasTotal || cycleUtilityCalculation.totalUnits <= 0;
+      !details.hasTotal || utilityTenantsReadyToBill(summary).length === 0;
     renderUtilityAllocationList(summary);
   }
 
   function renderUtilityAllocationList(summary = currentCycleSummary()) {
-    const tenants = summary.utilityBillableTenants;
+    const tenants = utilityTenantsForProperty(summary.utilityBillableTenants);
     if (!tenants.length) {
-      els.utilityAllocationList.innerHTML = `<div class="empty-state">No active tenants are billable for utilities.</div>`;
+      els.utilityAllocationList.innerHTML = `<div class="empty-state">No active tenants are billable for utilities at this property.</div>`;
       return;
     }
     els.utilityAllocationList.innerHTML = tenants.map((tenant) => renderUtilityAllocationRow(tenant, summary)).join("");
@@ -1211,18 +1590,20 @@
 
   function renderUtilityAllocationRow(tenant, summary) {
     const invoice = currentUtilityInvoiceForTenant(tenant.id, summary);
-    const calculation = utilityCalculationForTenant(tenant, cycleUtilityCalculation);
+    const calculation = invoice
+      ? normalizeUtilityCalculation(invoice.utilityCalculation)
+      : utilityCalculationForTenant(tenant, cycleUtilityCalculation);
     const details = utilityCalculationDetails(calculation);
-    const status = invoice ? invoiceStatusText(invoice) : "Not created";
+    const status = invoice ? invoiceStatusText(invoice) : details.hasTotal && details.share <= 0 ? "No charge" : "Not created";
     const amount = invoice
       ? invoiceCycleAmount(invoice, details.share)
       : details.hasTotal && details.share > 0
         ? formatMoney(details.share)
         : "$0.00";
-    const detail =
-      calculation.method === "equalSplit"
-        ? `${formatNumber(calculation.totalUnits)} shares`
-        : `${formatNumber(calculation.tenantUnits)} of ${formatNumber(calculation.totalUnits)} occupancy units`;
+    const allocation = calculation.method === "equalSplit"
+      ? `${formatNumber(calculation.totalUnits)} shares`
+      : `${formatNumber(calculation.tenantUnits)} of ${formatNumber(calculation.totalUnits)} occupancy units`;
+    const detail = invoice?.propertyName ? `${invoice.propertyName} · ${allocation}` : allocation;
     return renderCycleRow({
       tenant,
       title: [tenant.name, tenant.unit].filter(Boolean).join(" - "),
@@ -1240,7 +1621,7 @@
     const actions = invoice
       ? `
           <button class="small-button" data-load-invoice="${escapeAttr(invoice.id)}" type="button">Open</button>
-          <button class="small-button" data-copy-invoice-message="${escapeAttr(invoice.id)}" type="button">Message</button>
+          ${renderInvoiceEmailAction(invoice, "workflow")}
           <button class="small-button" data-toggle-paid-invoice="${escapeAttr(invoice.id)}" data-paid="${
           isInvoicePaid(invoice) ? "false" : "true"
         }" type="button">${isInvoicePaid(invoice) ? "Reopen" : "Mark paid"}</button>`
@@ -1306,6 +1687,111 @@
     return invoice?.status === "paid";
   }
 
+  function loadUtilityInputs(period) {
+    const property = selectedUtilityProperty();
+    utilityPropertyId = property.id;
+    const key = UTILITY_INPUTS_PREFIX + JSON.stringify([observedStateReplacementToken, property.id, normalizeCycleLabel(period)]);
+    if (key === utilityInputKey) return;
+    utilityInputKey = key;
+    cycleUtilityCalculation = normalizeUtilityCalculation(null);
+    const saved = utilityInputs.get(key) || savedUtilityInputs()[key];
+    if (saved) {
+      cycleUtilityCalculation = normalizeUtilityCalculation(saved);
+      return;
+    }
+    const prior = state.invoices.find((invoice) =>
+      invoice.propertyId === property.id &&
+      sameCycle(invoice.billingPeriod, period) &&
+      invoiceIncludesUtility(invoice)
+    );
+    if (prior) cycleUtilityCalculation = normalizeUtilityCalculation(prior.utilityCalculation);
+  }
+
+  function captureUtilityInputs() {
+    cycleUtilityCalculation = normalizeUtilityCalculation(readCycleUtilityCalculation());
+    if (!utilityInputKey) return;
+    utilityInputs.set(utilityInputKey, cycleUtilityCalculation);
+    pendingUtilityInputs.set(utilityInputKey, cycleUtilityCalculation);
+    updateUnloadWarning();
+    clearTimeout(utilitySaveTimer);
+    utilitySaveTimer = window.setTimeout(flushUtilityInputs, 200);
+  }
+
+  function savedUtilityInputs(values = vaultSnapshot.values) {
+    try {
+      return JSON.parse(ledgerValue(UTILITY_DRAFTS_KEY, values) || "{}") || {};
+    } catch (error) {
+      console.warn("Unable to read saved utility inputs.", error);
+      return {};
+    }
+  }
+
+  function flushUtilityInputs() {
+    clearTimeout(utilitySaveTimer);
+    utilityWrite = utilityWrite.then(async () => {
+      if (!pendingUtilityInputs.size) return true;
+      const updates = new Map(pendingUtilityInputs);
+      const token = observedStateReplacementToken;
+      try {
+        const saved = await withVaultWrite(async () => {
+          const base = await refreshVault();
+          if (token !== readStateReplacementToken()) return false;
+          await commitVault(base, withUtilityInputs(base.values, updates));
+          return true;
+        });
+        if (!saved) {
+          showToast("The ledger was replaced before these utility inputs could be saved. Review the new ledger before billing.");
+          return false;
+        }
+        clearCommittedUtilityInputs(updates);
+        return true;
+      } catch (error) {
+        console.warn("Unable to save encrypted utility inputs.", error);
+        showToast("Utility inputs could not be saved. Check browser storage and retry.");
+        return false;
+      }
+    });
+    return utilityWrite;
+  }
+
+  function withUtilityInputs(values, updates) {
+    if (!updates.size) return values;
+    const drafts = { ...savedUtilityInputs(values), ...Object.fromEntries(updates) };
+    return { ...values, [UTILITY_DRAFTS_KEY]: JSON.stringify(drafts) };
+  }
+
+  function clearCommittedUtilityInputs(updates) {
+    for (const [key, input] of updates) {
+      if (pendingUtilityInputs.get(key) === input) pendingUtilityInputs.delete(key);
+    }
+    updateUnloadWarning();
+  }
+
+  function clearUtilityInputs() {
+    clearTimeout(utilitySaveTimer);
+    utilityInputKey = "";
+    utilityInputs.clear();
+    pendingUtilityInputs.clear();
+    updateUnloadWarning();
+  }
+
+  function applyUtilityInputsToNewDraft() {
+    if (selectedInvoiceId || !invoiceAllowsUtility(draft.invoiceType)) return;
+    draft.utilityCalculation = utilityCalculationForTenant(getTenant(draft.tenantId), cycleUtilityCalculation);
+    fillUtilityCalculationForm(draft.utilityCalculation);
+  }
+
+  function changeUtilityProperty() {
+    if (!confirmDiscardInvoiceDraft()) {
+      els.utilityProperty.value = utilityPropertyId;
+      return;
+    }
+    utilityPropertyId = els.utilityProperty.value;
+    cancelScheduledDraftRender();
+    startNewInvoice("utility", { silent: true, discardConfirmed: true });
+    renderWorkflowPanels();
+  }
+
   function fillCycleUtilityCalculationForm(calculation) {
     const current = normalizeUtilityCalculation(calculation);
     els.cycleUtilityMethod.value = current.method;
@@ -1331,17 +1817,18 @@
   async function handleCycleActionClick(event) {
     const paidButton = event.target.closest("[data-toggle-paid-invoice]");
     const loadButton = event.target.closest("[data-load-invoice]");
-    const messageButton = event.target.closest("[data-copy-invoice-message]");
+    const emailButton = event.target.closest("[data-email-invoice]");
     const rentButton = event.target.closest("[data-create-rent-invoice]");
     const utilityButton = event.target.closest("[data-create-utility-invoice]");
     const securityButton = event.target.closest("[data-create-security-deposit-invoice]");
 
-    if (paidButton || loadButton || messageButton) {
+    if (paidButton || loadButton || emailButton) {
       handleInvoiceHistoryClick(event);
       return;
     }
 
     if (rentButton) {
+      if (!confirmDiscardInvoiceDraft()) return;
       const invoice = createRentInvoiceForTenant(rentButton.dataset.createRentInvoice);
       if (!invoice) return;
       await finalizeCreatedInvoices([invoice], {
@@ -1355,7 +1842,8 @@
     }
 
     if (utilityButton) {
-      cycleUtilityCalculation = readCycleUtilityCalculation();
+      if (!confirmDiscardInvoiceDraft()) return;
+      captureUtilityInputs();
       const invoice = createUtilityInvoiceForTenant(utilityButton.dataset.createUtilityInvoice, cycleUtilityCalculation);
       if (!invoice) return;
       await finalizeCreatedInvoices([invoice], {
@@ -1369,6 +1857,7 @@
     }
 
     if (securityButton) {
+      if (!confirmDiscardInvoiceDraft()) return;
       const invoice = createSecurityDepositInvoiceForTenant(securityButton.dataset.createSecurityDepositInvoice);
       if (!invoice) return;
       await finalizeCreatedInvoices([invoice], {
@@ -1392,7 +1881,7 @@
     const confirmed = window.confirm(
       `Create ${tenants.length} rent invoice${tenants.length === 1 ? "" : "s"} for ${summary.period}?`
     );
-    if (!confirmed) return;
+    if (!confirmed || !confirmDiscardInvoiceDraft()) return;
 
     const createdInvoices = tenants.map((tenant) => createRentInvoiceForTenant(tenant.id, summary)).filter(Boolean);
     if (!createdInvoices.length) {
@@ -1412,8 +1901,8 @@
   async function finalizeCreatedInvoices(invoices, options) {
     if (!invoices.length) return false;
     const { workflow, saveReason, driveActionLabel, driveSuccessMessage, localMessage } = options;
+    if (!await saveState(saveReason)) return false;
     selectInvoiceForWorkflow(invoices[0], workflow);
-    if (!saveState(saveReason)) return false;
     renderAll();
     setView(workflow, { preserveDraft: true });
     const uploadDraftRevision = draftEditRevision;
@@ -1436,6 +1925,7 @@
   }
 
   function selectInvoiceForWorkflow(invoice, workflow) {
+    clearInvoiceDraft();
     selectedInvoiceId = invoice.id;
     selectedTenantId = invoice.tenantId;
     draft = clone(invoice);
@@ -1472,7 +1962,7 @@
         tenants.length === 1 ? "" : "s"
       } using the ${summary.period} billing period?`
     );
-    if (!confirmed) return;
+    if (!confirmed || !confirmDiscardInvoiceDraft()) return;
 
     const createdInvoices = tenants
       .map((tenant) => createSecurityDepositInvoiceForTenant(tenant.id, summary))
@@ -1517,8 +2007,8 @@
       tenantId,
       {
         invoiceType: "utility",
-        isEligible: isUtilityBillableTenant,
-        invalidMessage: "Choose a utility-billable tenant before creating a utility invoice.",
+        isEligible: (tenant) => isUtilityBillableTenant(tenant) && propertyForTenant(tenant).id === selectedUtilityProperty().id,
+        invalidMessage: "Choose a utility-billable tenant at the selected property.",
         findExisting: currentUtilityInvoiceForTenant,
         duplicateMessage: "Utility invoice already exists.",
         billingPeriod: (cycleSummary) => cycleSummary.utilityPeriod,
@@ -1580,13 +2070,15 @@
 
   function openInvoiceById(invoiceId, options = {}) {
     const invoice = state.invoices.find((item) => item.id === invoiceId);
-    if (!invoice) return false;
+    if (!invoice || !confirmDiscardInvoiceDraft()) return false;
+    clearInvoiceDraft();
     selectedInvoiceId = invoice.id;
     selectedTenantId = invoice.tenantId;
     draft = clone(invoice);
     currentWorkflow = workflowFromInvoiceType(invoice.invoiceType);
     if (currentWorkflow === "utility") {
-      cycleUtilityCalculation = normalizeUtilityCalculation(invoice.utilityCalculation);
+      utilityPropertyId = invoice.propertyId || propertyForTenant(getTenant(invoice.tenantId)).id;
+      loadUtilityInputs(currentCycleSummary().utilityPeriod);
     }
     renderAll();
     setView(currentWorkflow, { preserveDraft: true });
@@ -1610,7 +2102,20 @@
   function renderOverview(summary = currentCycleSummary()) {
     if (!els.overviewCycleLabel) return;
     els.overviewCycleLabel.textContent = `Rent: ${summary.period} | Utilities: ${summary.utilityPeriod} | Due ${formatDate(summary.dueDate)}`;
-    els.overviewCycleStatus.textContent = summary.openInvoices ? `${summary.openInvoices} open` : "Clear";
+    const pending = [
+      { view: "rent", label: "Create rent invoices", count: summary.missingRent.length },
+      { view: "utility", label: "Calculate utilities", count: summary.missingUtilities.length },
+      { view: "security", label: "Create deposit invoices", count: summary.missingSecurityDeposits.length },
+    ];
+    const remaining = pending.reduce((sum, step) => sum + step.count, 0);
+    els.overviewCycleStatus.textContent = remaining ? `${remaining} to bill`
+      : summary.openInvoices ? `${summary.openInvoices} open` : "Clear";
+    const nextAction = pending.find((step) => step.count > 0);
+    els.overviewNextAction.hidden = !nextAction;
+    if (nextAction) {
+      els.overviewNextAction.dataset.view = nextAction.view;
+      els.overviewNextAction.textContent = `${nextAction.label} (${nextAction.count})`;
+    }
     els.cycleExpectedRent.textContent = formatMoney(summary.expectedRent);
     els.cycleRentInvoiced.textContent = formatMoney(summary.rentInvoiced);
     els.cycleUtilityInvoiced.textContent = formatMoney(summary.utilityInvoiced);
@@ -2011,7 +2516,12 @@
   function renderInvoiceActionItems(invoices, emptyMessage, detailForInvoice) {
     if (!invoices.length) return `<div class="empty-state">${escapeHtml(emptyMessage)}</div>`;
     return invoices
-      .map((invoice) => renderInvoiceMiniItem(invoice, detailForInvoice(invoice), { includePayment: true }))
+      .map((invoice) =>
+        renderInvoiceMiniItem(invoice, detailForInvoice(invoice), {
+          includePayment: true,
+          emailPurpose: "payment_reminder",
+        })
+      )
       .join("");
   }
 
@@ -2020,12 +2530,11 @@
     return invoices
       .map((invoice) => {
         const tenant = getTenant(invoice.tenantId);
-        const emailHref = invoiceMailtoHref(invoice);
-        const emailAction = emailHref ? `<a class="small-button" href="${escapeAttr(emailHref)}">Email</a>` : "";
-        return renderInvoiceMiniItem(invoice, invoiceMessageSubject(invoice), {
+        const email = buildInvoiceEmail("payment_reminder", invoice);
+        return renderInvoiceMiniItem(invoice, email.subject, {
           tone: tenant?.email ? "info" : "warning",
           includePayment: false,
-          extraActions: emailAction,
+          emailPurpose: "payment_reminder",
         });
       })
       .join("");
@@ -2048,7 +2557,7 @@
         </div>
         <div class="card-actions">
           <button class="small-button" data-load-invoice="${escapeAttr(invoice.id)}" type="button">Open</button>
-          <button class="small-button" data-copy-invoice-message="${escapeAttr(invoice.id)}" type="button">Copy message</button>
+          ${renderInvoiceEmailAction(invoice, options.emailPurpose || "workflow")}
           ${paymentAction}
           ${options.extraActions || ""}
         </div>
@@ -2059,7 +2568,7 @@
     const viewButton = event.target.closest("[data-open-view]");
     const lockButton = event.target.closest("[data-lock-current-cycle]");
     const invoiceAction = event.target.closest(
-      "[data-load-invoice], [data-toggle-paid-invoice], [data-delete-invoice], [data-copy-invoice-message]"
+      "[data-load-invoice], [data-toggle-paid-invoice], [data-delete-invoice], [data-email-invoice]"
     );
 
     if (viewButton) {
@@ -2125,53 +2634,764 @@
     return duplicates;
   }
 
-  async function copyInvoiceMessage(invoiceId) {
+  function emailPurposeForInvoice(invoice, requestedPurpose = "") {
+    const available = availableEmailPurposes(invoice);
+    if (EMAIL_PURPOSES.has(requestedPurpose) && available.includes(requestedPurpose)) return requestedPurpose;
+    if (requestedPurpose === "overdue" || requestedPurpose === "communication") {
+      if (available.includes("payment_reminder")) return "payment_reminder";
+    }
+    if (
+      available.includes("payment_received") &&
+      (invoice?.status === "paid" || invoice?.status === "partial")
+    ) {
+      return "payment_received";
+    }
+    if (available.includes("new_invoice")) return "new_invoice";
+    return available[0] || "";
+  }
+
+  function availableEmailPurposes(invoice) {
+    const status = normalizeInvoiceStatus(invoice?.status);
+    const hasPayment = normalizeInvoicePayments(invoice?.payments).length > 0;
+    const balance = calculateTotal(invoice || {});
+    if (status === "paid") return hasPayment ? ["payment_received"] : [];
+    if (status === "partial") {
+      return [
+        ...(hasPayment ? ["payment_received"] : []),
+        ...(balance > 0 ? ["payment_reminder"] : []),
+      ];
+    }
+    return ["new_invoice", ...(balance > 0 ? ["payment_reminder"] : [])];
+  }
+
+  function renderInvoiceEmailAction(invoice, requestedPurpose = "workflow") {
+    const purpose = emailPurposeForInvoice(invoice, requestedPurpose);
+    if (!purpose) {
+      return '<button class="small-button" type="button" disabled title="No recorded payment details are available for this paid invoice.">Email unavailable</button>';
+    }
+    const label = purpose === "payment_received" ? "Receipt" : "Email";
+    return `<button class="small-button" data-email-invoice="${escapeAttr(
+      invoice.id
+    )}" data-email-purpose="${escapeAttr(purpose)}" type="button">${label}</button>`;
+  }
+
+  function buildInvoiceEmail(purpose, invoice, payment) {
+    if (!EMAIL_PURPOSES.has(purpose)) throw new Error("Choose a valid email context.");
+    if (!invoice) throw new Error("The invoice is no longer available.");
+    if (!availableEmailPurposes(invoice).includes(purpose)) {
+      if (purpose === "payment_received") throw new Error("Record a payment before preparing a payment email.");
+      if (purpose === "payment_reminder") throw new Error("A paid or zero-balance invoice cannot receive a reminder.");
+      throw new Error("New-invoice email is available only for an open invoice.");
+    }
+
+    const tenant = getTenant(invoice.tenantId);
+    const landlord = state.landlord || {};
+    const firstName = emailTextPart(tenant?.name).split(/\s+/)[0] || "there";
+    const invoiceNumber = emailTextPart(invoice.invoiceNumber) || "your invoice";
+    const invoiceType = emailTextPart(invoiceTypeLabel(invoice.invoiceType)).toLowerCase().replace(/ invoice$/, "") || "rental";
+    const billingPeriod = emailTextPart(invoice.billingPeriod) || "the current billing period";
+    const balance = calculateTotal(invoice);
+    const signOff = ["", "Thank you,", emailTextPart(landlord.name) || "Rent Ledger"];
+    const paymentInstructions = String(invoice.paymentInstructions || landlord.paymentInstructions || "").trim();
+    let subject = "";
+    let lines = [];
+
+    if (purpose === "new_invoice") {
+      subject = `New ${invoiceType} invoice ${invoiceNumber} - ${billingPeriod}`;
+      lines = [
+        `Hello ${firstName},`,
+        "",
+        `Your new ${invoiceType} invoice ${invoiceNumber} for ${billingPeriod} is ready.`,
+        `Amount due: ${formatMoney(balance)}`,
+        invoice.dueDate ? `Due date: ${formatDate(invoice.dueDate)}` : null,
+        paymentInstructions ? `Payment instructions: ${paymentInstructions}` : null,
+        "The invoice PDF is attached.",
+        ...signOff,
+      ];
+    } else if (purpose === "payment_received") {
+      const latestPayment = payment || latestInvoicePayment(invoice);
+      if (!latestPayment || toNumber(latestPayment.amount) <= 0) {
+        throw new Error("Record a payment before preparing a payment email.");
+      }
+      const paidInFull = invoice.status === "paid" || balance <= 0;
+      subject = paidInFull
+        ? `Payment received - ${invoiceNumber} paid in full`
+        : `Partial payment received - ${invoiceNumber}`;
+      lines = [
+        `Hello ${firstName},`,
+        "",
+        `We received your ${paidInFull ? "payment" : "partial payment"} of ${formatMoney(
+          latestPayment.amount
+        )} on ${formatDate(latestPayment.date) || "the recorded payment date"} for invoice ${invoiceNumber}.`,
+        paidInFull
+          ? "This invoice is now paid in full."
+          : `Remaining balance: ${formatMoney(balance)}`,
+        ...signOff,
+      ];
+    } else {
+      const overdueDays = daysPastDue(invoice);
+      const today = toDateInput(new Date());
+      const dueLine = overdueDays
+        ? `The ${invoice.status === "partial" ? "remaining " : ""}balance was due ${formatDate(
+            invoice.dueDate
+          )} and is ${overdueDays} day${overdueDays === 1 ? "" : "s"} overdue.`
+        : invoice.dueDate === today
+          ? "The balance is due today."
+          : invoice.dueDate
+            ? `The balance is due ${formatDate(invoice.dueDate)}.`
+            : null;
+      subject = `Payment reminder - ${invoiceNumber} - ${formatMoney(balance)} due`;
+      lines = [
+        `Hello ${firstName},`,
+        "",
+        `This is a payment reminder for invoice ${invoiceNumber} (${invoiceType}) for ${billingPeriod}.`,
+        `${invoice.status === "partial" ? "Remaining balance" : "Balance due"}: ${formatMoney(balance)}`,
+        dueLine,
+        paymentInstructions ? `Payment instructions: ${paymentInstructions}` : null,
+        "The current invoice PDF is attached.",
+        ...signOff,
+      ];
+    }
+
+    return {
+      purpose,
+      subject: emailTextPart(subject),
+      body: lines.filter((line) => line !== null).join("\n"),
+      attachPdf: purpose === "new_invoice" || purpose === "payment_reminder",
+      attachmentName: invoicePdfFileName(invoice, tenant),
+    };
+  }
+
+  function latestInvoicePayment(invoice) {
+    const payments = normalizeInvoicePayments(invoice?.payments);
+    return payments[payments.length - 1] || null;
+  }
+
+  function emailTextPart(value) {
+    return String(value || "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  }
+
+  function openEmailDialog(invoiceId, purpose) {
     const invoice = state.invoices.find((item) => item.id === invoiceId);
-    if (!invoice) return;
-    const message = invoiceMessage(invoice);
+    if (!invoice || !els.emailDialog) return;
+    const selectedPurpose = emailPurposeForInvoice(invoice, purpose);
+    if (!selectedPurpose) {
+      showToast("No recorded payment details are available for this paid invoice.");
+      return;
+    }
+    const tenant = getTenant(invoice.tenantId);
+    emailDialogState = {
+      invoiceId: invoice.id,
+      fingerprint: invoiceReviewFingerprint(invoice, tenant, state.landlord),
+      purpose: selectedPurpose,
+      returnFocus: document.activeElement,
+    };
+
+    configureEmailPurposeOptions(invoice, selectedPurpose);
+    els.emailDialogTitle.textContent = `Email ${invoice.invoiceNumber || "invoice"}`;
+    els.emailFrom.value = String(state.landlord.email || "").trim();
+    els.emailAccount.value = emailAccountEmail;
+    els.emailTo.value = String(tenant?.email || "").trim();
+    els.emailFrom.readOnly = true;
+    els.emailAccount.readOnly = true;
+    els.emailTo.readOnly = true;
     try {
-      await navigator.clipboard.writeText(message);
-      showToast("Message copied.");
+      applyEmailDraft(buildInvoiceEmail(selectedPurpose, invoice));
+      setEmailDialogStatus(emailDialogReadyMessage());
     } catch (error) {
-      console.warn("Unable to copy invoice message.", error);
+      els.emailSubject.value = "";
+      els.emailBody.value = "";
+      els.emailAttachmentRow.hidden = true;
+      els.emailAttachmentName.textContent = "No attachment";
+      setEmailDialogStatus(error.message || "This email context is not available.", "error");
+    }
+    els.emailDialog.hidden = false;
+    updateEmailDialogControls();
+    els.emailSubject.focus();
+  }
+
+  function configureEmailPurposeOptions(invoice, selectedPurpose) {
+    if (!els.emailPurpose) return;
+    const available = new Set(availableEmailPurposes(invoice));
+    [...els.emailPurpose.options].forEach((option) => {
+      option.disabled = !available.has(option.value);
+    });
+    els.emailPurpose.value = selectedPurpose;
+  }
+
+  function refreshEmailDraftForPurpose() {
+    if (!emailDialogState) return;
+    const invoice = state.invoices.find((item) => item.id === emailDialogState.invoiceId);
+    if (!invoice) {
+      setEmailDialogStatus("This invoice is no longer available.", "error");
+      updateEmailDialogControls();
+      return;
+    }
+    const purpose = els.emailPurpose.value;
+    try {
+      const message = buildInvoiceEmail(purpose, invoice);
+      emailDialogState.purpose = purpose;
+      applyEmailDraft(message);
+      setEmailDialogStatus(emailDialogReadyMessage());
+    } catch (error) {
+      setEmailDialogStatus(error.message || "Choose another email context.", "error");
+    }
+    updateEmailDialogControls();
+  }
+
+  function applyEmailDraft(message) {
+    els.emailSubject.value = message.subject;
+    els.emailBody.value = message.body;
+    els.emailAttachmentRow.hidden = !message.attachPdf;
+    els.emailAttachmentName.textContent = message.attachPdf ? message.attachmentName : "No attachment";
+  }
+
+  function emailDialogReadyMessage() {
+    if (!emailOriginAllowed()) {
+      return `Direct send is available only at ${EMAIL_PRODUCTION_ORIGIN}. You can still copy this reviewed email.`;
+    }
+    if (!emailAccessToken || !emailAccountEmail) {
+      return "Send will ask Google to authorize Gmail. You can also connect first in Settings.";
+    }
+    const from = String(state.landlord.email || "").trim();
+    if (from && from.toLowerCase() !== emailAccountEmail.toLowerCase()) {
+      return `${from} must be a verified Send mail as alias of ${emailAccountEmail}.`;
+    }
+    return `Ready to send from ${from || "the saved landlord email"}.`;
+  }
+
+  function updateEmailDialogControls() {
+    if (!els.emailSend) return;
+    const invoice = emailDialogState
+      ? state.invoices.find((item) => item.id === emailDialogState.invoiceId)
+      : null;
+    const purpose = els.emailPurpose?.value || "";
+    const purposeAllowed = invoice && availableEmailPurposes(invoice).includes(purpose);
+    els.emailSend.disabled =
+      emailSendInFlight ||
+      !emailOriginAllowed() ||
+      !isValidGoogleClientId(appSettings.emailGoogleClientId) ||
+      Boolean(emailDialogState?.sentMessageId) ||
+      Boolean(emailDialogState?.deliveryUncertain) ||
+      !purposeAllowed;
+    if (els.emailCopy) els.emailCopy.disabled = emailSendInFlight || !emailDialogState;
+    if (els.emailCancel) els.emailCancel.disabled = emailSendInFlight;
+    if (els.emailPurpose) els.emailPurpose.disabled = emailSendInFlight;
+    if (els.emailSubject) els.emailSubject.disabled = emailSendInFlight;
+    if (els.emailBody) els.emailBody.disabled = emailSendInFlight;
+    els.emailSend.textContent = emailDialogState?.sentMessageId
+      ? "Sent"
+      : emailSendInFlight
+        ? "Sending..."
+        : emailDialogState?.deliveryUncertain
+          ? "Check Sent"
+          : "Send";
+  }
+
+  function handleEmailDialogKeydown(event) {
+    if (!emailDialogState || !els.emailDialog || els.emailDialog.hidden) return;
+    if (event.key === "Escape" && !emailSendInFlight) {
+      event.preventDefault();
+      closeEmailDialog();
+      return;
+    }
+    trapDialogTab(event, els.emailDialog);
+  }
+
+  function trapDialogTab(event, dialog) {
+    if (event.key !== "Tab") return;
+    const focusable = [...dialog.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+    )].filter((element) => !element.hidden && element.getClientRects().length > 0);
+    if (!focusable.length) {
+      event.preventDefault();
+      return;
+    }
+
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
+  function closeEmailDialog() {
+    if (emailSendInFlight || !els.emailDialog) return;
+    const returnFocus = emailDialogState?.returnFocus;
+    emailDialogState = null;
+    els.emailDialog.hidden = true;
+    setEmailDialogStatus("");
+    if (returnFocus && document.contains(returnFocus) && typeof returnFocus.focus === "function") returnFocus.focus();
+  }
+
+  async function copyReviewedEmail() {
+    if (!emailDialogState) return;
+    const subject = String(els.emailSubject.value || "").trim();
+    const body = String(els.emailBody.value || "").trim();
+    try {
+      await navigator.clipboard.writeText([`Subject: ${subject}`, "", body].join("\n"));
+      setEmailDialogStatus("Reviewed subject and message copied.");
+      showToast("Email copied.");
+    } catch (error) {
+      console.warn("Unable to copy the reviewed email.", error);
+      setEmailDialogStatus("Copy is unavailable in this browser.", "error");
       showToast("Copy unavailable in this browser.");
     }
   }
 
-  function invoiceMessageSubject(invoice) {
-    return `${invoice.invoiceNumber || "Invoice"} ${invoice.billingPeriod || ""} balance ${formatMoney(
-      calculateTotal(invoice)
-    )}`.trim();
+  function setEmailDialogStatus(message, tone = "") {
+    if (!els.emailDialogStatus) return;
+    els.emailDialogStatus.textContent = message || "";
+    els.emailDialogStatus.dataset.tone = tone;
+    els.emailDialogStatus.classList.toggle("is-error", tone === "error");
+    els.emailDialogStatus.classList.toggle("is-success", tone === "success");
   }
 
-  function invoiceMessage(invoice) {
-    const tenant = getTenant(invoice.tenantId);
-    const firstName = String(tenant?.name || "").trim().split(/\s+/)[0] || "there";
-    const balanceLabel = invoice.status === "partial" ? "remaining balance" : "balance";
-    const dueLabel = invoice.dueDate ? ` due ${formatDate(invoice.dueDate)}` : "";
-    return [
-      `Hello ${firstName},`,
-      "",
-      `This is a reminder for ${invoice.invoiceNumber || "your invoice"} (${invoiceTypeLabel(
-        invoice.invoiceType
-      )}) for ${invoice.billingPeriod || "the current billing period"}.`,
-      `The ${balanceLabel}${dueLabel} is ${formatMoney(calculateTotal(invoice))}.`,
-      state.landlord.paymentInstructions ? `Payment instructions: ${state.landlord.paymentInstructions}` : null,
-      "",
-      "Thank you,",
-      state.landlord.name || "Rent Ledger",
-    ]
-      .filter((line) => line !== null)
-      .join("\n");
+  async function sendInvoiceEmail() {
+    if (emailSendInFlight || !emailDialogState || emailDialogState.sentMessageId || emailDialogState.deliveryUncertain) return;
+    saveEmailSettings(false);
+    if (!emailOriginAllowed()) {
+      setEmailDialogStatus(`Direct email is available only at ${EMAIL_PRODUCTION_ORIGIN}.`, "error");
+      return;
+    }
+    if (!isValidGoogleClientId(appSettings.emailGoogleClientId)) {
+      setEmailDialogStatus("Add a valid dedicated Gmail OAuth client ID in Settings.", "error");
+      return;
+    }
+
+    emailSendInFlight = true;
+    updateEmailDialogControls();
+    try {
+      let invoice = await assertEmailDialogCurrent();
+      const tenant = getTenant(invoice.tenantId);
+      const purpose = els.emailPurpose.value;
+      const from = validateEmailAddress(els.emailFrom.value, "Landlord From address");
+      const to = validateEmailAddress(els.emailTo.value, "Tenant recipient");
+      const expectedFrom = validateEmailAddress(state.landlord.email, "Saved landlord email");
+      const expectedTo = validateEmailAddress(tenant?.email, "Saved tenant email");
+      if (from.toLowerCase() !== expectedFrom.toLowerCase() || to.toLowerCase() !== expectedTo.toLowerCase()) {
+        throw new Error("The sender or recipient changed. Close this dialog and review the saved contact details.");
+      }
+      const subject = assertSafeHeaderValue(els.emailSubject.value, "Subject", 180);
+      const body = String(els.emailBody.value || "").trim();
+      if (!body) throw new Error("Enter an email message before sending.");
+      if (body.length > 200000) throw new Error("The email message is too long to send safely.");
+
+      if (!emailAccessToken) {
+        setEmailDialogStatus("Google confirmation is required before this email can send.");
+        await requestEmailAccess(appSettings.emailRemembered ? "" : "consent");
+      }
+      if (!emailAccountEmail) {
+        const account = await fetchEmailAccount();
+        emailAccountEmail = validateEmailAddress(account.email, "Google account");
+        appSettings.emailRemembered = true;
+        localStorage.setItem(APP_SETTINGS_KEY, JSON.stringify(appSettings));
+        renderEmailStatus();
+        updateEmailDialogAccount();
+      }
+
+      invoice = await assertEmailDialogCurrent();
+      const reviewedMessage = buildInvoiceEmail(purpose, invoice);
+      const attachment = reviewedMessage.attachPdf
+        ? {
+            blob: createInvoicePdfBlob(invoice),
+            fileName: reviewedMessage.attachmentName,
+          }
+        : null;
+      const raw = await buildGmailRawMessage({ from, to, subject, body, attachment });
+      await assertEmailDialogCurrent();
+      setEmailDialogStatus(`Sending through Gmail as ${emailAccountEmail}...`);
+      let response;
+      let responseBody;
+      try {
+        response = await fetchEmailRequest(
+          EMAIL_SEND_URL,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${emailAccessToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ raw }),
+          },
+          EMAIL_SEND_TIMEOUT_MS,
+          true
+        );
+        responseBody = await readEmailApiResponse(response);
+      } catch (error) {
+        error.deliveryUncertain = true;
+        throw error;
+      }
+      if (!response.ok) {
+        const error = new Error(`GMAIL_SEND_${response.status}`);
+        error.status = response.status;
+        error.responseBody = responseBody;
+        throw error;
+      }
+      if (!responseBody?.id) {
+        const error = new Error("GMAIL_SEND_UNCONFIRMED");
+        error.deliveryUncertain = true;
+        throw error;
+      }
+
+      emailDialogState.sentMessageId = responseBody.id;
+      setEmailDialogStatus(`Sent to ${to} through Gmail.`, "success");
+      updateEmailDialogControls();
+      const auditSaved = await persistEmailAudit({
+        purpose,
+        invoiceNumber: invoice.invoiceNumber || "Invoice",
+        sender: from,
+        recipient: to,
+      });
+      if (!auditSaved) {
+        setEmailDialogStatus(`Sent to ${to} through Gmail. The local audit entry could not be saved.`, "error");
+      }
+      showToast("Email sent.");
+    } catch (error) {
+      console.error(error);
+      handleEmailSendError(error);
+    } finally {
+      emailSendInFlight = false;
+      renderEmailStatus();
+      updateEmailDialogControls();
+    }
   }
 
-  function invoiceMailtoHref(invoice) {
-    const tenant = getTenant(invoice.tenantId);
-    const email = String(tenant?.email || "").trim();
-    if (!email) return "";
-    return `mailto:${encodeURIComponent(email)}?subject=${encodeURIComponent(
-      invoiceMessageSubject(invoice)
-    )}&body=${encodeURIComponent(invoiceMessage(invoice))}`;
+  async function assertEmailDialogCurrent() {
+    await localWrite;
+    await refreshVault();
+    if (!emailDialogState) throw new Error("Close and reopen the email review.");
+    if (stateReplacementIsPending()) {
+      throw new Error("Data was replaced in another tab. Close this email and review the current invoice before sending.");
+    }
+    const invoice = state.invoices.find((item) => item.id === emailDialogState.invoiceId);
+    const tenant = invoice ? getTenant(invoice.tenantId) : null;
+    if (!invoice || invoiceReviewFingerprint(invoice, tenant, state.landlord) !== emailDialogState.fingerprint) {
+      throw new Error("Invoice or contact details changed. Close this email and review the current data before sending.");
+    }
+    const storedFingerprint = storedEmailInvoiceFingerprint(emailDialogState.invoiceId);
+    if (!storedFingerprint || storedFingerprint !== emailDialogState.fingerprint) {
+      throw new Error("Invoice data changed in another tab. Close this email and review it again before sending.");
+    }
+    if (!availableEmailPurposes(invoice).includes(els.emailPurpose.value)) {
+      throw new Error("This email context is no longer valid for the invoice.");
+    }
+    return invoice;
+  }
+
+  function invoiceReviewFingerprint(invoice, tenant, landlord) {
+    if (!invoice) return "";
+    return JSON.stringify({
+      invoice: {
+        id: String(invoice.id || ""),
+        tenantId: String(invoice.tenantId || ""),
+        invoiceType: normalizeInvoiceType(invoice.invoiceType),
+        invoiceNumber: String(invoice.invoiceNumber || ""),
+        issueDate: String(invoice.issueDate || ""),
+        dueDate: String(invoice.dueDate || ""),
+        billingPeriod: String(invoice.billingPeriod || ""),
+        propertyId: String(invoice.propertyId || ""),
+        propertyName: String(invoice.propertyName || ""),
+        lineItems: (Array.isArray(invoice.lineItems) ? invoice.lineItems : []).map((item) => ({
+          type: String(item?.type || ""),
+          description: String(item?.description || ""),
+          amount: toNumber(item?.amount),
+          generatedUtility: Boolean(item?.generatedUtility),
+        })),
+        utilityCalculation: normalizeUtilityCalculation(invoice.utilityCalculation),
+        previousBalance: toNumber(invoice.previousBalance),
+        credits: toNumber(invoice.credits),
+        payments: (Array.isArray(invoice.payments) ? invoice.payments : []).map((payment) => ({
+          date: String(payment?.date || ""),
+          amount: toNumber(payment?.amount),
+          method: String(payment?.method || "Payment"),
+        })),
+        status: normalizeInvoiceStatus(invoice.status),
+        notes: String(invoice.notes || ""),
+        paymentInstructions: String(invoice.paymentInstructions || ""),
+      },
+      tenant: tenant
+        ? {
+            name: String(tenant.name || ""),
+            unit: String(tenant.unit || ""),
+            address: String(tenant.address || ""),
+            email: String(tenant.email || ""),
+            phone: String(tenant.phone || ""),
+          }
+        : null,
+      landlord: {
+        name: String(landlord?.name || ""),
+        address: String(landlord?.address || ""),
+        email: String(landlord?.email || ""),
+        phone: String(landlord?.phone || ""),
+        paymentInstructions: String(landlord?.paymentInstructions || ""),
+      },
+    });
+  }
+
+  function storedEmailInvoiceFingerprint(invoiceId) {
+    try {
+      const stored = JSON.parse(ledgerValue(STORAGE_KEY) || "{}");
+      const invoices = Array.isArray(stored.invoices) ? stored.invoices : [];
+      const tenants = Array.isArray(stored.tenants) ? stored.tenants : [];
+      const invoice = invoices.find((item) => item?.id === invoiceId);
+      const tenant = invoice ? tenants.find((item) => item?.id === invoice.tenantId) : null;
+      return invoiceReviewFingerprint(invoice, tenant, stored.landlord || {});
+    } catch (error) {
+      console.warn("Unable to verify the saved invoice before email.", error);
+      return "";
+    }
+  }
+
+  function validateEmailAddress(value, label) {
+    const email = String(value || "").trim();
+    assertSafeHeaderValue(email, label);
+    if (
+      email.length > 254 ||
+      !/^[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+$/i.test(email)
+    ) {
+      throw new Error(`${label} is missing or invalid.`);
+    }
+    return email;
+  }
+
+  function assertSafeHeaderValue(value, label, maxLength = 998) {
+    const text = String(value || "").trim();
+    if (!text) throw new Error(`${label} is required.`);
+    if (/[\r\n\u0000]/.test(text)) throw new Error(`${label} contains an unsafe line break.`);
+    if (text.length > maxLength) throw new Error(`${label} is too long.`);
+    return text;
+  }
+
+  async function buildGmailRawMessage(message) {
+    const from = validateEmailAddress(message?.from, "From address");
+    const to = validateEmailAddress(message?.to, "Recipient");
+    const subject = assertSafeHeaderValue(message?.subject, "Subject", 180);
+    const body = String(message?.body || "").replace(/\r?\n/g, "\r\n");
+    const headers = [
+      "MIME-Version: 1.0",
+      `From: <${from}>`,
+      `To: <${to}>`,
+      `Subject: ${encodeMimeHeader(subject)}`,
+    ];
+    let mime = "";
+
+    if (!message?.attachment) {
+      mime = [
+        ...headers,
+        'Content-Type: text/plain; charset="UTF-8"',
+        "Content-Transfer-Encoding: base64",
+        "",
+        wrapMimeBase64(textToBase64(body)),
+      ].join("\r\n");
+    } else {
+      const boundary = `rent-ledger-${cryptoId().replace(/[^A-Za-z0-9-]/g, "")}`;
+      const fileName = sanitizeEmailAttachmentName(message.attachment.fileName);
+      const fallbackName = fileName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "invoice.pdf";
+      const encodedName = encodeURIComponent(fileName).replace(/[!'()*]/g, (character) =>
+        `%${character.charCodeAt(0).toString(16).toUpperCase()}`
+      );
+      const attachmentBytes = new Uint8Array(await message.attachment.blob.arrayBuffer());
+      mime = [
+        ...headers,
+        `Content-Type: multipart/mixed; boundary="${boundary}"`,
+        "",
+        `--${boundary}`,
+        'Content-Type: text/plain; charset="UTF-8"',
+        "Content-Transfer-Encoding: base64",
+        "",
+        wrapMimeBase64(textToBase64(body)),
+        `--${boundary}`,
+        `Content-Type: application/pdf; name="${fallbackName}"`,
+        `Content-Disposition: attachment; filename="${fallbackName}"; filename*=UTF-8''${encodedName}`,
+        "Content-Transfer-Encoding: base64",
+        "",
+        wrapMimeBase64(bytesToBase64(attachmentBytes)),
+        `--${boundary}--`,
+        "",
+      ].join("\r\n");
+    }
+    return base64UrlFromBase64(bytesToBase64(new TextEncoder().encode(mime)));
+  }
+
+  function sanitizeEmailAttachmentName(value) {
+    const name = String(value || "invoice.pdf")
+      .replace(/[\u0000-\u001f\u007f]/g, "")
+      .replace(/[<>:"/\\|?*]/g, "-")
+      .trim();
+    const withExtension = name.toLowerCase().endsWith(".pdf") ? name : `${name || "invoice"}.pdf`;
+    return withExtension.slice(0, 180);
+  }
+
+  function textToBase64(value) {
+    return bytesToBase64(new TextEncoder().encode(String(value || "")));
+  }
+
+  function encodeMimeHeader(value) {
+    const chunks = [];
+    let chunk = "";
+    for (const character of String(value || "")) {
+      const candidate = `${chunk}${character}`;
+      if (chunk && new TextEncoder().encode(candidate).length > 45) {
+        chunks.push(chunk);
+        chunk = character;
+      } else {
+        chunk = candidate;
+      }
+    }
+    if (chunk) chunks.push(chunk);
+    return chunks.map((part) => `=?UTF-8?B?${textToBase64(part)}?=`).join("\r\n ");
+  }
+
+  function bytesToBase64(bytes) {
+    let binary = "";
+    const chunkSize = 0x8000;
+    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+    }
+    return window.btoa(binary);
+  }
+
+  function wrapMimeBase64(value) {
+    return String(value || "").match(/.{1,76}/g)?.join("\r\n") || "";
+  }
+
+  function base64UrlFromBase64(value) {
+    return String(value || "").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  }
+
+  async function readEmailApiResponse(response) {
+    const text = await response.text();
+    if (!text) return {};
+    try {
+      return JSON.parse(text);
+    } catch (error) {
+      return { text };
+    }
+  }
+
+  async function fetchEmailRequest(url, options, timeoutMs, deliveryUncertain = false) {
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } catch (error) {
+      if (controller.signal.aborted) {
+        const timeoutError = new Error("EMAIL_REQUEST_TIMEOUT");
+        timeoutError.deliveryUncertain = deliveryUncertain;
+        throw timeoutError;
+      }
+      throw error;
+    } finally {
+      window.clearTimeout(timeoutId);
+    }
+  }
+
+  function handleEmailSendError(error) {
+    const status = Number(error?.status || 0);
+    const message = String(error?.message || "");
+    if (message.startsWith("EMAIL_USERINFO_") || message === "EMAIL_ACCOUNT_UNVERIFIED") {
+      emailAccessToken = "";
+      emailAccountEmail = "";
+      setEmailDialogStatus("The authorized Google account could not be verified. Reconnect Gmail; no email was sent.", "error");
+      return;
+    }
+    if (message === "EMAIL_REQUEST_TIMEOUT" && !error?.deliveryUncertain) {
+      setEmailDialogStatus("Google account verification timed out before sending. Check your connection and try again.", "error");
+      return;
+    }
+    if (status === 401) {
+      emailAccessToken = "";
+      emailAccountEmail = "";
+      setEmailDialogStatus("Gmail authorization expired. Connect again; no email was confirmed sent.", "error");
+      return;
+    }
+    if (status === 403) {
+      setEmailDialogStatus(
+        "Gmail rejected the sender or permission. Confirm the landlord email is a verified Send mail as alias, then reconnect.",
+        "error"
+      );
+      return;
+    }
+    if (status === 429) {
+      setEmailDialogStatus("Gmail is rate limiting sends. Wait before trying again; no email was confirmed sent.", "error");
+      return;
+    }
+    if (status >= 500 || error?.deliveryUncertain) {
+      if (emailDialogState) emailDialogState.deliveryUncertain = true;
+      setEmailDialogStatus(
+        "Delivery could not be confirmed. Check Gmail Sent before trying again so the tenant does not receive a duplicate.",
+        "error"
+      );
+      return;
+    }
+    if (status === 400) {
+      setEmailDialogStatus(
+        "Gmail rejected the email. Confirm the landlord email is a verified Send mail as alias and review the addresses.",
+        "error"
+      );
+      return;
+    }
+    if (error instanceof TypeError) {
+      setEmailDialogStatus("Google could not be reached before sending. Check your connection; no email was sent.", "error");
+      return;
+    }
+    if (
+      message.includes("popup") ||
+      message.includes("access_denied") ||
+      message.includes("EMAIL_OAUTH") ||
+      message.includes("EMAIL_TOKEN")
+    ) {
+      setEmailDialogStatus("Google authorization was cancelled or failed. No email was sent.", "error");
+      return;
+    }
+    setEmailDialogStatus(message || "Email could not be sent. No email was confirmed sent.", "error");
+  }
+
+  async function persistEmailAudit(details) {
+    try {
+      return (await withDriveStateLock(() => withVaultWrite(async () => {
+        const base = await refreshVault();
+        const value = ledgerValue(STORAGE_KEY);
+        const latest = readFullBackup(value);
+        const token = readStateReplacementToken();
+        latest.closedPeriods = readCanonicalClosedPeriods(latest.closedPeriods);
+        const sameLedger = !stateReplacementIsPending() && !ledgerDataChanged(value);
+        const event = {
+          id: cryptoId(),
+          createdAt: new Date().toISOString(),
+          type: "email",
+          message: `Sent ${emailPurposeLabel(details.purpose)} for ${details.invoiceNumber} to ${details.recipient}.`,
+          tenantCount: latest.tenants.length,
+          invoiceCount: latest.invoices.length,
+          emailPurpose: details.purpose,
+          invoiceNumber: String(details.invoiceNumber || ""),
+          sender: String(details.sender || ""),
+          recipient: String(details.recipient || ""),
+        };
+        const entries = [event, ...readLocalEmailAudit(token)].slice(0, MAX_AUDIT_EVENTS);
+        await commitVault(base, { ...base.values, [EMAIL_AUDIT_KEY]: JSON.stringify({ token, entries }) });
+        latest.auditEvents = mergeAuditEvents(latest.auditEvents, entries);
+        state.auditEvents = mergeAuditEvents(state.auditEvents, latest.auditEvents);
+        stateWriteRevision += 1;
+        renderAuditTrail();
+        if (sameLedger) queueDriveSync(event.message);
+        return true;
+      }))) === true;
+    } catch (error) {
+      console.warn("Email was sent, but its local audit event could not be saved.", error);
+      return false;
+    }
+  }
+
+  function emailPurposeLabel(purpose) {
+    if (purpose === "new_invoice") return "new invoice email";
+    if (purpose === "payment_received") return "payment received email";
+    return "payment reminder email";
   }
 
   function tenantDisplayLabel(tenant) {
@@ -2190,6 +3410,7 @@
     const paid = isInvoicePaid(invoice);
     const detailParts = [invoiceTypeLabel(invoice.invoiceType)];
     if (showBillingPeriod) detailParts.push(invoice.billingPeriod || "");
+    if (invoice.propertyName) detailParts.push(invoice.propertyName);
     detailParts.push(formatMoney(calculateTotal(invoice)), invoiceStatusText(invoice));
 
     return `
@@ -2200,7 +3421,7 @@
         </div>
         <div class="card-actions">
           <button class="small-button" data-load-invoice="${escapeAttr(invoice.id)}" type="button">Open</button>
-          <button class="small-button" data-copy-invoice-message="${escapeAttr(invoice.id)}" type="button">Message</button>
+          ${renderInvoiceEmailAction(invoice, "workflow")}
           <button class="small-button" data-toggle-paid-invoice="${escapeAttr(invoice.id)}" data-paid="${
             paid ? "false" : "true"
           }" type="button">${paid ? "Reopen" : "Mark paid"}</button>
@@ -2211,7 +3432,7 @@
 
   async function saveInvoice(event) {
     event.preventDefault();
-    const invoice = persistCurrentInvoice("Saved invoice");
+    const invoice = await persistCurrentInvoice("Saved invoice");
     if (!invoice) return;
     renderAll();
     const uploadDraftRevision = draftEditRevision;
@@ -2232,7 +3453,7 @@
     showToast(driveSaved ? "Invoice saved to browser and Drive." : "Invoice saved locally. Drive save skipped.");
   }
 
-  function persistCurrentInvoice(reason) {
+  async function persistCurrentInvoice(reason) {
     syncDraftFromForm();
 
     if (!draft.tenantId) {
@@ -2262,6 +3483,7 @@
       return null;
     }
 
+    if (!confirmAdditionalCycleInvoice(invoice, existingInvoice)) return null;
     if (
       !confirmLockedInvoiceChange(
         [existingInvoice, invoice],
@@ -2269,6 +3491,14 @@
       )
     ) {
       return null;
+    }
+    if (existingInvoice) {
+      invoice.payments = normalizeInvoicePayments(existingInvoice.payments);
+      if (invoice.payments.length) {
+        invoice.status = calculateTotal(invoice) <= 0 ? "paid" : "partial";
+      } else if (existingInvoice.status === "paid" && calculateTotal(existingInvoice) <= 0 && calculateTotal(invoice) > 0) {
+        invoice.status = "open";
+      }
     }
     if (existingIndex >= 0) {
       state.invoices[existingIndex] = invoice;
@@ -2278,11 +3508,33 @@
 
     selectedInvoiceId = invoice.id;
     draft = clone(invoice);
-    if (!saveState(reason)) return null;
+    if (!await saveState(reason)) return null;
+    clearInvoiceDraft();
     return invoice;
   }
 
+  function confirmAdditionalCycleInvoice(invoice, existingInvoice) {
+    if (!normalizeCycleLabel(invoice.billingPeriod)) return true;
+    const sameSavedCycle = existingInvoice?.tenantId === invoice.tenantId &&
+      sameCycle(existingInvoice.billingPeriod, invoice.billingPeriod);
+    for (const [label, includesCharge] of [["rent", invoiceIncludesRent], ["utility", invoiceIncludesUtility]]) {
+      if (!includesCharge(invoice) || (sameSavedCycle && includesCharge(existingInvoice))) continue;
+      const alreadyBilled = state.invoices.find((saved) =>
+        saved.id !== invoice.id &&
+        saved.tenantId === invoice.tenantId &&
+        sameCycle(saved.billingPeriod, invoice.billingPeriod) &&
+        includesCharge(saved)
+      );
+      if (alreadyBilled && !window.confirm(
+        `${alreadyBilled.invoiceNumber || "An invoice"} already bills ${label} for this tenant in ${invoice.billingPeriod}. Save an additional ${label} charge?`
+      )) return false;
+    }
+    return true;
+  }
+
   function startNewInvoice(invoiceType = currentWorkflow || draft?.invoiceType || "rent", options = {}) {
+    if (!options.discardConfirmed && !confirmDiscardInvoiceDraft()) return false;
+    clearInvoiceDraft();
     selectedInvoiceId = "";
     const nextType = workflowFromInvoiceType(invoiceType);
     currentWorkflow = nextType;
@@ -2296,18 +3548,21 @@
     const canKeepTenant =
       currentTenant &&
       currentTenant.active !== false &&
-      (nextType !== "utility" || isUtilityBillableTenant(currentTenant)) &&
+      (nextType !== "utility" || (isUtilityBillableTenant(currentTenant) &&
+        propertyForTenant(currentTenant).id === selectedUtilityProperty().id)) &&
       (nextType !== "security" || toNumber(currentTenant.securityDeposit) > 0);
     const tenantId = canKeepTenant ? selectedTenantId : fallbackTenantId;
     selectedTenantId = tenantId || "";
     draft = createBlankInvoice(selectedTenantId, nextType);
     if (nextType === "utility") {
+      loadUtilityInputs(currentCycleSummary().utilityPeriod);
       draft.utilityCalculation = utilityCalculationForTenant(getTenant(selectedTenantId), cycleUtilityCalculation);
     }
     renderInvoiceEditor();
     renderInvoicePreview();
     renderOverview();
     if (!options.silent) showToast("Fresh invoice form ready.");
+    return true;
   }
 
   function setInvoicePaid(invoiceId, paid) {
@@ -2318,7 +3573,7 @@
     reopenInvoice(invoiceId);
   }
 
-  function openPaymentDialog(invoiceId) {
+  async function openPaymentDialog(invoiceId) {
     const invoice = state.invoices.find((item) => item.id === invoiceId);
     if (!invoice) return;
     const balance = calculateTotal(invoice);
@@ -2327,12 +3582,14 @@
       invoice.status = "paid";
       clearInvoiceDriveMetadata(invoice);
       invoice.updatedAt = new Date().toISOString();
-      if (!saveState("Marked invoice paid")) return;
+      if (!await saveState("Marked invoice paid")) return;
+      updateDraftPayment(invoice);
       renderAll();
       showToast("Invoice marked paid.");
       return;
     }
     paymentDialogInvoiceId = invoice.id;
+    paymentDialogReturnFocus = document.activeElement;
     els.partialPaymentFields.hidden = true;
     els.partialPaymentAmount.value = "";
     els.partialPaymentAmount.max = String(balance);
@@ -2352,13 +3609,18 @@
   }
 
   function closePaymentDialog() {
+    const opener = paymentDialogReturnFocus?.isConnected
+      ? paymentDialogReturnFocus
+      : document.querySelector(`.view.is-active [data-toggle-paid-invoice="${CSS.escape(paymentDialogInvoiceId)}"]`);
     paymentDialogInvoiceId = "";
+    paymentDialogReturnFocus = null;
     els.paymentDialog.hidden = true;
     els.partialPaymentFields.hidden = true;
     els.partialPaymentAmount.value = "";
+    opener?.focus({ preventScroll: true });
   }
 
-  function recordInvoicePayment(invoiceId, mode) {
+  async function recordInvoicePayment(invoiceId, mode) {
     const invoice = state.invoices.find((item) => item.id === invoiceId);
     if (!invoice) return;
     const balance = calculateTotal(invoice);
@@ -2367,9 +3629,10 @@
       invoice.status = "paid";
       clearInvoiceDriveMetadata(invoice);
       invoice.updatedAt = new Date().toISOString();
-      if (!saveState("Marked invoice paid")) return;
-      closePaymentDialog();
+      if (!await saveState("Marked invoice paid")) return;
+      updateDraftPayment(invoice);
       renderAll();
+      closePaymentDialog();
       showToast("Invoice marked paid.");
       return;
     }
@@ -2397,13 +3660,22 @@
     invoice.status = calculateTotal(invoice) <= 0 ? "paid" : "partial";
     clearInvoiceDriveMetadata(invoice);
     invoice.updatedAt = new Date().toISOString();
-    if (selectedInvoiceId === invoiceId) {
-      draft = clone(invoice);
-    }
-    if (!saveState(invoice.status === "paid" ? "Marked invoice paid" : "Recorded partial payment")) return;
-    closePaymentDialog();
+    if (!await saveState(invoice.status === "paid" ? "Marked invoice paid" : "Recorded partial payment")) return;
+    updateDraftPayment(invoice);
     renderAll();
+    closePaymentDialog();
     showToast(invoice.status === "paid" ? "Invoice marked paid." : "Partial payment recorded.");
+  }
+
+  function updateDraftPayment(invoice) {
+    if (selectedInvoiceId !== invoice.id) return;
+    if (!draftIsDirty) {
+      draft = clone(invoice);
+      return;
+    }
+    draft.payments = normalizeInvoicePayments(invoice.payments);
+    draft.status = invoice.status;
+    clearInvoiceDriveMetadata(draft);
   }
 
   function paymentDialogCopy(invoice) {
@@ -2420,7 +3692,7 @@
     )}. Choose Full to pay the remaining balance or enter a partial amount.`;
   }
 
-  function reopenInvoice(invoiceId) {
+  async function reopenInvoice(invoiceId) {
     const invoice = state.invoices.find((item) => item.id === invoiceId);
     if (!invoice) return;
     if (!confirmLockedInvoiceChange(invoice, "reopen this invoice")) return;
@@ -2428,27 +3700,25 @@
     invoice.payments = [];
     clearInvoiceDriveMetadata(invoice);
     invoice.updatedAt = new Date().toISOString();
-    if (selectedInvoiceId === invoiceId) {
-      draft = clone(invoice);
-    }
-    if (!saveState("Reopened invoice")) return;
+    if (!await saveState("Reopened invoice")) return;
+    updateDraftPayment(invoice);
     renderAll();
     showToast("Invoice reopened.");
   }
 
-  function handleInvoiceHistoryClick(event) {
+  async function handleInvoiceHistoryClick(event) {
     const paidButton = event.target.closest("[data-toggle-paid-invoice]");
     const loadButton = event.target.closest("[data-load-invoice]");
     const deleteButton = event.target.closest("[data-delete-invoice]");
-    const messageButton = event.target.closest("[data-copy-invoice-message]");
+    const emailButton = event.target.closest("[data-email-invoice]");
 
     if (paidButton) {
       setInvoicePaid(paidButton.dataset.togglePaidInvoice, paidButton.dataset.paid === "true");
       return;
     }
 
-    if (messageButton) {
-      copyInvoiceMessage(messageButton.dataset.copyInvoiceMessage);
+    if (emailButton) {
+      openEmailDialog(emailButton.dataset.emailInvoice, emailButton.dataset.emailPurpose);
       return;
     }
 
@@ -2467,14 +3737,14 @@
       if (!window.confirm(deleteMessage)) return;
       if (!confirmLockedInvoiceChange(invoice, "delete this invoice")) return;
       state.invoices = state.invoices.filter((invoice) => invoice.id !== id);
-      if (selectedInvoiceId === id) startNewInvoice();
-      if (!saveState("Deleted invoice")) return;
+      if (selectedInvoiceId === id) startNewInvoice(currentWorkflow, { discardConfirmed: true });
+      if (!await saveState("Deleted invoice")) return;
       renderAll();
       showToast("Invoice deleted.");
     }
   }
 
-  function clearPaidInvoices() {
+  async function clearPaidInvoices() {
     const paidInvoices = state.invoices.filter((invoice) => invoice.status === "paid");
     const retainedDepositInvoices = paidInvoices.filter(invoiceIncludesSecurityDeposit);
     const deletablePaidInvoices = paidInvoices.filter((invoice) => !invoiceIncludesSecurityDeposit(invoice));
@@ -2504,10 +3774,10 @@
     const deletedIds = new Set(deletablePaidInvoices.map((invoice) => invoice.id));
     state.invoices = state.invoices.filter((invoice) => !deletedIds.has(invoice.id));
     if (selectedInvoiceId && !state.invoices.some((invoice) => invoice.id === selectedInvoiceId)) {
-      startNewInvoice();
+      startNewInvoice(currentWorkflow, { discardConfirmed: true });
     }
     if (
-      !saveState(
+      !await saveState(
         `Deleted ${paidCount} paid non-deposit invoice${paidCount === 1 ? "" : "s"}; retained ${
           retainedDepositInvoices.length
         } paid security deposit invoice${retainedDepositInvoices.length === 1 ? "" : "s"}`
@@ -2527,7 +3797,7 @@
     );
   }
 
-  function saveTenant(event) {
+  async function saveTenant(event) {
     event.preventDefault();
     const id = els.tenantId.value || cryptoId();
     const existingTenant = state.tenants.find((item) => item.id === id);
@@ -2535,6 +3805,7 @@
       id,
       name: els.tenantName.value.trim(),
       unit: els.tenantUnit.value.trim(),
+      propertyId: els.tenantProperty.value || state.properties[0].id,
       address: els.tenantAddress.value.trim(),
       email: els.tenantEmail.value.trim(),
       phone: formatPhoneNumber(els.tenantPhone.value),
@@ -2572,10 +3843,16 @@
         draft = createBlankInvoice(selectedTenantId);
       }
     }
-    if (!saveState("Saved tenant")) return;
+    if (!await saveState("Saved tenant")) return;
     fillTenantForm(id);
     renderAll();
     showToast("Tenant saved.");
+  }
+
+  function openTenantEditor(id) {
+    fillTenantForm(id);
+    els.tenantProfilePanel.scrollIntoView({ block: "start" });
+    els.tenantName.focus({ preventScroll: true });
   }
 
   function fillTenantForm(id) {
@@ -2597,12 +3874,13 @@
     els.tenantId.value = tenant.id;
     els.tenantName.value = tenant.name || "";
     els.tenantUnit.value = tenant.unit || "";
+    renderPropertySelect(els.tenantProperty, propertyForTenant(tenant).id);
     els.tenantAddress.value = tenant.address || "";
     els.tenantEmail.value = tenant.email || "";
     els.tenantPhone.value = formatPhoneNumber(tenant.phone);
     els.tenantRent.value = normalizeNumberInput(tenant.rent);
     els.tenantSecurityDeposit.value = normalizeNumberInput(tenant.securityDeposit);
-    els.tenantUtilityUnits.value = normalizeNumberInput(tenant.utilityUnits || 1);
+    els.tenantUtilityUnits.value = String(tenant.utilityUnits ?? 1);
     els.tenantMemo.value = tenant.memo || "";
     els.tenantActive.checked = tenant.active !== false;
     els.tenantExcludeUtilities.checked = Boolean(tenant.excludeUtilities);
@@ -2610,7 +3888,7 @@
     els.deleteTenant.disabled = !tenant.id;
   }
 
-  function deleteTenant() {
+  async function deleteTenant() {
     const id = els.tenantId.value;
     if (!id) return;
     const invoiceCount = state.invoices.filter((invoice) => invoice.tenantId === id).length;
@@ -2623,7 +3901,7 @@
     if (selectedTenantId === id) selectedTenantId = firstActiveTenantId() || "";
     tenantEditorId = selectedTenantId;
     if (draft.tenantId === id) draft = createBlankInvoice(selectedTenantId);
-    if (!saveState("Deleted tenant")) return;
+    if (!await saveState("Deleted tenant")) return;
     fillTenantForm(selectedTenantId);
     renderAll();
     showToast("Tenant deleted.");
@@ -2637,7 +3915,7 @@
     els.paymentInstructions.value = state.landlord.paymentInstructions || "";
   }
 
-  function saveLandlord(event) {
+  async function saveLandlord(event) {
     event.preventDefault();
     state.landlord = {
       name: els.landlordName.value.trim(),
@@ -2646,7 +3924,7 @@
       phone: formatPhoneNumber(els.landlordPhone.value),
       paymentInstructions: els.paymentInstructions.value.trim(),
     };
-    if (!saveState("Saved settings")) return;
+    if (!await saveState("Saved settings")) return;
     renderInvoicePreview();
     showToast("Settings saved.");
   }
@@ -2655,6 +3933,12 @@
     els.googleClientId.value = appSettings.googleClientId || "";
     els.driveAutoSync.checked = Boolean(appSettings.driveAutoSync);
     renderDriveStatus();
+  }
+
+  function fillEmailSettingsForm() {
+    if (!els.emailGoogleClientId) return;
+    els.emailGoogleClientId.value = appSettings.emailGoogleClientId || "";
+    renderEmailStatus();
   }
 
   function saveDriveSettings(showMessage) {
@@ -2714,6 +3998,153 @@
     }
   }
 
+  function saveEmailSettings(showMessage) {
+    if (!els.emailGoogleClientId) return;
+    const previousClientId = appSettings.emailGoogleClientId;
+    const nextClientId = cleanGoogleClientId(els.emailGoogleClientId.value);
+    els.emailGoogleClientId.value = nextClientId;
+    appSettings = {
+      ...appSettings,
+      emailGoogleClientId: nextClientId,
+    };
+    if (previousClientId !== nextClientId) {
+      emailAccessToken = "";
+      emailTokenClient = null;
+      emailAccountEmail = "";
+      appSettings.emailRemembered = false;
+    }
+    localStorage.setItem(APP_SETTINGS_KEY, JSON.stringify(appSettings));
+    renderEmailStatus();
+    updateEmailDialogAccount();
+    if (showMessage) showToast("Email settings saved.");
+  }
+
+  function renderEmailStatus(message) {
+    if (!els.emailStatus || !els.connectEmail) return;
+    const candidateClientId = cleanGoogleClientId(els.emailGoogleClientId?.value || appSettings.emailGoogleClientId);
+    const allowed = emailOriginAllowed();
+    const validClientId = isValidGoogleClientId(candidateClientId);
+    els.connectEmail.disabled = !allowed || !validClientId;
+    if (message) {
+      els.emailStatus.textContent = message;
+    } else if (!allowed) {
+      els.emailStatus.textContent = `Direct email is disabled on this address. Use ${EMAIL_PRODUCTION_ORIGIN}.`;
+    } else if (!candidateClientId) {
+      els.emailStatus.textContent = "Setup needed: add the dedicated Gmail OAuth client ID.";
+    } else if (!validClientId) {
+      els.emailStatus.textContent = "Setup needed: Gmail OAuth client ID is invalid.";
+    } else if (emailAccessToken && emailAccountEmail) {
+      els.emailStatus.textContent = `Connected as ${emailAccountEmail}. Ready to send reviewed emails.`;
+    } else if (appSettings.emailRemembered) {
+      els.emailStatus.textContent = "Previously connected. Click Connect Gmail to authorize this browser session.";
+    } else {
+      els.emailStatus.textContent = "Not connected. Click Connect Gmail.";
+    }
+    updateEmailDialogControls();
+  }
+
+  function emailOriginAllowed() {
+    if (window.location.origin === EMAIL_PRODUCTION_ORIGIN) return true;
+    const testOrigin = window.__RENT_LEDGER_EMAIL_TEST_ORIGIN__;
+    const localTestHost = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(window.location.hostname);
+    return (
+      window.__RENT_LEDGER_ENABLE_TEST_HOOKS__ === true &&
+      localTestHost &&
+      typeof testOrigin === "string" &&
+      testOrigin === window.location.origin
+    );
+  }
+
+  async function connectEmail() {
+    saveEmailSettings(false);
+    if (!emailOriginAllowed()) {
+      renderEmailStatus(`Direct email is available only at ${EMAIL_PRODUCTION_ORIGIN}.`);
+      showToast("Direct email is unavailable on this address.");
+      return;
+    }
+    if (!isValidGoogleClientId(appSettings.emailGoogleClientId)) {
+      renderEmailStatus("Setup needed: add a valid dedicated Gmail OAuth client ID.");
+      showToast("Add the Gmail OAuth client ID first.");
+      return;
+    }
+
+    try {
+      renderEmailStatus("Opening Gmail connection...");
+      await requestEmailAccess(appSettings.emailRemembered ? "" : "consent");
+      const account = await fetchEmailAccount();
+      emailAccountEmail = validateEmailAddress(account.email, "Google account");
+      appSettings.emailRemembered = true;
+      localStorage.setItem(APP_SETTINGS_KEY, JSON.stringify(appSettings));
+      renderEmailStatus();
+      updateEmailDialogAccount();
+      showToast(`Gmail connected as ${emailAccountEmail}.`);
+    } catch (error) {
+      console.error(error);
+      emailAccessToken = "";
+      emailAccountEmail = "";
+      renderEmailStatus(emailConnectionErrorMessage(error));
+      updateEmailDialogAccount();
+      showToast("Gmail connection failed.");
+    }
+  }
+
+  async function requestEmailAccess(prompt = "") {
+    if (!emailOriginAllowed()) throw new Error("EMAIL_ORIGIN_BLOCKED");
+    if (!isValidGoogleClientId(appSettings.emailGoogleClientId)) throw new Error("EMAIL_CLIENT_ID_INVALID");
+    await loadGoogleIdentityServices();
+    return new Promise((resolve, reject) => {
+      emailTokenClient = window.google.accounts.oauth2.initTokenClient({
+        client_id: appSettings.emailGoogleClientId,
+        scope: EMAIL_SCOPES,
+        callback: () => {},
+        error_callback: (error) => reject(new Error(error?.type || error?.message || "EMAIL_OAUTH_FAILED")),
+      });
+      emailTokenClient.callback = (response) => {
+        if (response.error) {
+          reject(new Error(response.error));
+          return;
+        }
+        emailAccessToken = String(response.access_token || "");
+        if (!emailAccessToken) {
+          reject(new Error("EMAIL_TOKEN_MISSING"));
+          return;
+        }
+        resolve(emailAccessToken);
+      };
+      emailTokenClient.requestAccessToken({ prompt });
+    });
+  }
+
+  async function fetchEmailAccount() {
+    const response = await fetchEmailRequest(
+      EMAIL_USERINFO_URL,
+      { headers: { Authorization: `Bearer ${emailAccessToken}` } },
+      EMAIL_ACCOUNT_TIMEOUT_MS
+    );
+    if (!response.ok) {
+      const error = new Error(`EMAIL_USERINFO_${response.status}`);
+      error.status = response.status;
+      throw error;
+    }
+    const profile = await response.json();
+    if (!profile?.email || profile.verified_email === false) throw new Error("EMAIL_ACCOUNT_UNVERIFIED");
+    return profile;
+  }
+
+  function emailConnectionErrorMessage(error) {
+    const status = Number(error?.status || 0);
+    if (status === 401 || status === 403) return "Gmail authorization was denied or expired. Click Connect Gmail.";
+    if (String(error?.message || "").includes("popup_closed")) return "Gmail connection was cancelled.";
+    return "Gmail connection was cancelled or failed. Try Connect Gmail again.";
+  }
+
+  function updateEmailDialogAccount() {
+    if (!els.emailAccount) return;
+    els.emailAccount.value = emailAccountEmail;
+    if (emailDialogState) setEmailDialogStatus(emailDialogReadyMessage());
+    updateEmailDialogControls();
+  }
+
   function syncDraftFromForm() {
     draft.tenantId = els.tenantSelect.value;
     draft.invoiceType = normalizeInvoiceType(els.invoiceType.value);
@@ -2752,8 +4183,12 @@
   }
 
   function getDraftSnapshot() {
+    const property = !selectedInvoiceId && invoiceAllowsUtility(draft.invoiceType)
+      ? propertyForTenant(getTenant(draft.tenantId || selectedTenantId))
+      : null;
     return {
       ...clone(draft),
+      ...(property ? { propertyId: property.id, propertyName: property.name } : {}),
       tenantId: draft.tenantId || selectedTenantId,
       invoiceType: normalizeInvoiceType(draft.invoiceType),
       status: draft.status || "open",
@@ -2773,6 +4208,7 @@
   function createBlankInvoice(tenantId, invoiceType = "rent") {
     const tenant = getTenant(tenantId);
     const normalizedType = normalizeInvoiceType(invoiceType);
+    const property = tenant && invoiceAllowsUtility(normalizedType) ? propertyForTenant(tenant) : null;
     const issueDate = toDateInput(new Date());
     const rentCycleDate = currentRentCycleDate();
     const dueDate = toDateInput(firstDayOfMonth(rentCycleDate));
@@ -2781,6 +4217,7 @@
       id: "",
       tenantId,
       invoiceType: normalizedType,
+      ...(property ? { propertyId: property.id, propertyName: property.name } : {}),
       invoiceNumber,
       issueDate,
       dueDate,
@@ -2887,7 +4324,7 @@
   function defaultUtilityCalculation(tenant) {
     return {
       method: "occupancyUnits",
-      tenantUnits: toNumber(tenant?.utilityUnits || 1),
+      tenantUnits: toNumber(tenant?.utilityUnits ?? 1),
       totalUnits: 0,
       electric: 0,
       waterSewer: 0,
@@ -2966,11 +4403,33 @@
 
   function markDirty() {
     draftEditRevision += 1;
+    draftIsDirty = true;
+    updateUnloadWarning();
     if (selectedInvoiceId) clearInvoiceDriveMetadata(draft);
-    els.saveState.textContent = selectedInvoiceId ? "Unsaved changes" : "Draft";
-    if (draft.status !== "paid") {
-      els.invoiceStatus.textContent = selectedInvoiceId ? "Unsaved changes" : "Draft";
+    els.saveState.textContent = invoiceStatusLabel();
+    els.invoiceStatus.textContent = invoiceStatusLabel();
+  }
+
+  function confirmDiscardInvoiceDraft() {
+    return !draftIsDirty || window.confirm("This invoice has unsaved changes. Discard them and continue?");
+  }
+
+  function warnBeforeClosingDraft(event) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
+
+  function updateUnloadWarning() {
+    if (draftIsDirty || pendingUtilityInputs.size || document.getElementById("app").inert) {
+      window.addEventListener("beforeunload", warnBeforeClosingDraft);
+    } else {
+      window.removeEventListener("beforeunload", warnBeforeClosingDraft);
     }
+  }
+
+  function clearInvoiceDraft() {
+    draftIsDirty = false;
+    updateUnloadWarning();
   }
 
   function setSavedStateLabel(driveSaved) {
@@ -3010,9 +4469,6 @@
     if (selectedInvoiceId === invoice.id && options.updateDraft !== false) {
       draft = clone(invoice);
     }
-    if (options.write !== false) {
-      if (!writeLocalState("Saved invoice to Drive")) return null;
-    }
     return invoice;
   }
 
@@ -3031,24 +4487,51 @@
     });
   }
 
-  function loadState() {
+  function ledgerValue(key, values = vaultSnapshot.values) {
+    return values[key] ?? null;
+  }
+
+  function readSavedLedger(snapshot = vaultSnapshot) {
+    const value = ledgerValue(STORAGE_KEY, snapshot.values);
+    const token = ledgerValue(STATE_REPLACEMENT_KEY, snapshot.values) || "";
+    const loadedState = stateFromStorageValue(value);
+    loadedState.closedPeriods = readCanonicalClosedPeriods(loadedState.closedPeriods, snapshot.values);
+    loadedState.auditEvents = mergeAuditEvents(loadedState.auditEvents, readLocalEmailAudit(token, snapshot.values));
+    return { state: loadedState, value, token };
+  }
+
+  async function refreshVault() {
+    const latest = await vault.read();
+    if (latest.revision > vaultSnapshot.revision) vaultSnapshot = latest;
+    return vaultSnapshot;
+  }
+
+  function withVaultWrite(callback) {
+    return navigator.locks?.request
+      ? navigator.locks.request("rent-ledger-vault-write", callback)
+      : callback();
+  }
+
+  async function commitVault(base, values) {
+    const committed = await vault.commit(base, values);
+    if (committed.revision >= vaultSnapshot.revision) vaultSnapshot = committed;
     try {
-      const loadedState = stateFromStorageValue(localStorage.getItem(STORAGE_KEY));
-      loadedState.closedPeriods = readCanonicalClosedPeriods(loadedState.closedPeriods);
-      return loadedState;
+      localStorage.setItem(VAULT_NOTICE_KEY, String(committed.revision));
     } catch (error) {
-      console.warn("Unable to load saved Rent Ledger data.", error);
-      const fallbackState = clone(defaultState);
-      fallbackState.closedPeriods = readCanonicalClosedPeriods(fallbackState.closedPeriods);
-      return fallbackState;
+      console.warn("Other tabs could not be notified of the ledger save.", error);
     }
+    return committed;
   }
 
   function stateFromStorageValue(stored) {
     if (!stored) return clone(defaultState);
     const parsed = JSON.parse(stored);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("The saved ledger is unreadable.");
+    }
     return normalizeState({
       landlord: { ...defaultState.landlord, ...(parsed.landlord || {}) },
+      properties: parsed.properties,
       tenants: Array.isArray(parsed.tenants) ? parsed.tenants : clone(defaultState.tenants),
       invoices: Array.isArray(parsed.invoices) ? parsed.invoices : [],
       closedPeriods: Array.isArray(parsed.closedPeriods) ? parsed.closedPeriods : [],
@@ -3056,33 +4539,14 @@
     });
   }
 
-  function readCanonicalClosedPeriods(fallback = [], options = {}) {
+  function readCanonicalClosedPeriods(fallback = [], values = vaultSnapshot.values) {
     try {
-      const stored = localStorage.getItem(CLOSED_PERIODS_KEY);
-      const closedPeriods =
-        stored === null
-          ? normalizeClosedPeriods(fallback)
-          : normalizeClosedPeriods(JSON.parse(stored));
-      if (stored === null && options.initialize !== false) {
-        localStorage.setItem(CLOSED_PERIODS_KEY, JSON.stringify(closedPeriods));
-      }
-      return closedPeriods;
+      const stored = ledgerValue(CLOSED_PERIODS_KEY, values);
+      return normalizeClosedPeriods(stored === null ? fallback : JSON.parse(stored));
     } catch (error) {
       console.warn("Unable to load canonical closed periods.", error);
-      const closedPeriods = normalizeClosedPeriods(fallback);
-      try {
-        localStorage.setItem(CLOSED_PERIODS_KEY, JSON.stringify(closedPeriods));
-      } catch (repairError) {
-        console.warn("Unable to repair canonical closed periods.", repairError);
-      }
-      return closedPeriods;
+      return normalizeClosedPeriods(fallback);
     }
-  }
-
-  function persistCanonicalClosedPeriods(periods = state.closedPeriods) {
-    const closedPeriods = normalizeClosedPeriods(periods);
-    localStorage.setItem(CLOSED_PERIODS_KEY, JSON.stringify(closedPeriods));
-    return closedPeriods;
   }
 
   function refreshCanonicalClosedPeriods() {
@@ -3091,95 +4555,87 @@
   }
 
   function readStateReplacementToken() {
-    try {
-      return localStorage.getItem(STATE_REPLACEMENT_KEY) || "";
-    } catch (error) {
-      console.warn("Unable to read the state replacement marker.", error);
-      return "";
-    }
+    return ledgerValue(STATE_REPLACEMENT_KEY) || "";
   }
 
   function stateReplacementIsPending() {
     return externalReplacementPending || readStateReplacementToken() !== observedStateReplacementToken;
   }
 
-  function readConsistentStateSnapshot() {
-    let lastState = null;
-    let lastToken = "";
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const tokenBefore = readStateReplacementToken();
-      const loadedState = loadState();
-      const tokenAfter = readStateReplacementToken();
-      lastState = loadedState;
-      lastToken = tokenAfter;
-      if (tokenBefore === tokenAfter) {
-        return { state: loadedState, token: tokenAfter, stable: true };
-      }
+  function ledgerDataChanged(value = ledgerValue(STORAGE_KEY)) {
+    if (value === observedLedgerValue) return false;
+    try {
+      const content = (raw) => {
+        if (!raw) return null;
+        const data = JSON.parse(raw);
+        delete data.auditEvents;
+        delete data.closedPeriods;
+        return JSON.stringify(data);
+      };
+      return content(value) !== content(observedLedgerValue);
+    } catch (error) {
+      console.warn("Unable to compare saved ledger data.", error);
+      return true;
     }
-    return { state: lastState || loadState(), token: lastToken, stable: false };
   }
 
-  function publishStateReplacement(reason) {
-    const token = JSON.stringify({
-      id: cryptoId(),
-      replacedAt: new Date().toISOString(),
-      reason: String(reason || "Replaced local data"),
-    });
-    localStorage.setItem(STATE_REPLACEMENT_KEY, token);
-    observedStateReplacementToken = token;
+  function reloadAfterExternalStateReplacement(message = "Data was replaced in another tab. The current saved state was reloaded instead of overwriting it.") {
+    const replacement = readSavedLedger();
+    state = replacement.state;
+    observedLedgerValue = replacement.value;
+    if (observedStateReplacementToken !== replacement.token) clearUtilityInputs();
+    observedStateReplacementToken = replacement.token;
     externalReplacementPending = false;
-  }
-
-  function reloadAfterExternalStateReplacement() {
-    const replacementSnapshot = readConsistentStateSnapshot();
-    if (!replacementSnapshot.stable) {
-      externalReplacementPending = true;
-      showToast("Data is still being replaced in another tab. Save was stopped; try again in a moment.");
-      return false;
-    }
-
-    state = replacementSnapshot.state;
-    selectedTenantId = firstActiveTenantId() || state.tenants[0]?.id || "";
-    selectedInvoiceId = "";
-    tenantEditorId = selectedTenantId;
-    draft = createBlankInvoice(selectedTenantId, currentWorkflow);
-    cycleUtilityCalculation = normalizeUtilityCalculation(draft.utilityCalculation);
-    if (paymentDialogInvoiceId) closePaymentDialog();
-    observedStateReplacementToken = replacementSnapshot.token;
-    externalReplacementPending = false;
-    fillLandlordForm();
-    fillTenantForm(selectedTenantId);
-    renderAll();
-    showToast("Data was replaced in another tab. The current saved state was reloaded instead of overwriting it.");
+    resetLedgerForms();
+    showToast(message);
     return true;
   }
 
-  function handleStorageChange(event) {
+  function resetLedgerForms() {
+    clearInvoiceDraft();
+    selectedTenantId = firstActiveTenantId() || state.tenants[0]?.id || "";
+    selectedInvoiceId = "";
+    draft = createBlankInvoice(selectedTenantId, currentWorkflow);
+    cycleUtilityCalculation = normalizeUtilityCalculation(draft.utilityCalculation);
+    if (paymentDialogInvoiceId) closePaymentDialog();
+    fillLandlordForm();
+    fillTenantForm(selectedTenantId);
+    renderAll();
+  }
+
+  async function handleStorageChange(event) {
     if (event.storageArea && event.storageArea !== localStorage) return;
     if (event.oldValue === event.newValue) return;
-
-    if (event.key === STATE_REPLACEMENT_KEY) {
-      if (event.newValue === observedStateReplacementToken) return;
-      externalReplacementPending = true;
-      if (els.toast) {
-        showToast("Data was replaced in another Rent Ledger tab. Open forms are preserved, but reload before saving.");
-      }
+    if (event.key === STORAGE_KEY && event.newValue) {
+      showToast("An older tab saved another copy. Close older tabs, then lock and unlock to protect it.");
       return;
     }
-
-    if (event.key !== CLOSED_PERIODS_KEY) return;
+    if (event.key !== VAULT_NOTICE_KEY) return;
 
     try {
+      await refreshVault();
+      await localWrite;
+      const periods = JSON.stringify(state.closedPeriods);
+      if (stateReplacementIsPending()) {
+        if (!externalReplacementPending) {
+          externalReplacementPending = true;
+          showToast("Data was replaced in another Rent Ledger tab. Open forms are preserved, but reload before saving.");
+        }
+        return;
+      }
+      mergeLatestAuditEvents();
+      renderAuditTrail();
       refreshCanonicalClosedPeriods();
-      stateWriteRevision += 1;
-      const summary = currentCycleSummary();
-      renderPeriodLocks(summary);
-      renderOverview(summary);
-      if (els.toast) {
+      if (periods !== JSON.stringify(state.closedPeriods)) {
+        stateWriteRevision += 1;
+        const summary = currentCycleSummary();
+        renderPeriodLocks(summary);
+        renderOverview(summary);
         showToast("Period safeguards updated from another Rent Ledger tab. Open forms were left unchanged.");
       }
+      renderBackupStatus();
     } catch (error) {
-      console.warn("Unable to apply closed periods from another tab.", error);
+      console.warn("Unable to refresh encrypted records from another tab.", error);
     }
   }
 
@@ -3195,6 +4651,10 @@
         googleClientId: isValidGoogleClientId(storedClientId)
           ? storedClientId
           : DEFAULT_GOOGLE_CLIENT_ID,
+        emailGoogleClientId: isValidGoogleClientId(parsed.emailGoogleClientId)
+          ? cleanGoogleClientId(parsed.emailGoogleClientId)
+          : "",
+        emailRemembered: Boolean(parsed.emailRemembered),
         driveAutoSync: Boolean(parsed.driveAutoSync),
         driveRemembered,
         driveFolderId: String(parsed.driveFolderId || "").trim(),
@@ -3206,6 +4666,8 @@
       console.warn("Unable to load Rent Ledger settings.", error);
       return {
         googleClientId: DEFAULT_GOOGLE_CLIENT_ID,
+        emailGoogleClientId: "",
+        emailRemembered: false,
         driveAutoSync: false,
         driveRemembered: false,
         driveFolderId: "",
@@ -3216,80 +4678,152 @@
     }
   }
 
-  function saveState(reason = "Saved data", options = {}) {
-    if (!options.stateReplacement && stateReplacementIsPending()) {
-      reloadAfterExternalStateReplacement();
-      return false;
-    }
-    if (!writeLocalState(reason, options)) return false;
+  async function saveState(reason = "Saved data", options = {}) {
+    if (!await writeLocalState(reason, options)) return false;
     queueDriveSync(reason);
     return true;
   }
 
-  function writeLocalState(reason = "Saved data", options = {}) {
-    if (!options.stateReplacement && stateReplacementIsPending()) {
-      reloadAfterExternalStateReplacement();
+  function writeLocalState(reason, options = {}) {
+    const app = document.getElementById("app");
+    app.inert = true;
+    updateUnloadWarning();
+    const basePeriods = ledgerValue(CLOSED_PERIODS_KEY);
+    const pendingPeriods = options.persistClosedPeriods ? normalizeClosedPeriods((options.replacement || state).closedPeriods) : null;
+    const pending = localWrite.then(() => persistLocalState(reason, options, basePeriods, pendingPeriods)).finally(() => {
+      if (localWrite === pending) {
+        app.inert = false;
+        updateUnloadWarning();
+      }
+    });
+    localWrite = pending;
+    return pending;
+  }
+
+  async function persistLocalState(reason, options, basePeriods, pendingPeriods) {
+    try {
+      return await withVaultWrite(async () => {
+        const base = await refreshVault();
+        if (options.checkpoint && !ledgerMatchesCheckpoint(options.checkpoint)) return stopStaleReplacement();
+        if (!options.replacement && stateReplacementIsPending()) {
+          reloadAfterExternalStateReplacement();
+          return false;
+        }
+        if (!options.replacement &&
+          (ledgerDataChanged() || basePeriods !== ledgerValue(CLOSED_PERIODS_KEY))) {
+          reloadAfterExternalStateReplacement("Saved records changed in another tab. Reloaded the current ledger. Review it before trying again.");
+          return false;
+        }
+
+        const nextState = options.replacement || state;
+        const values = { ...base.values };
+        const backups = loadLocalBackups();
+        if (options.beforeReason) recordLocalBackup(backups, options.beforeReason, readSavedLedger(base).state);
+
+        nextState.closedPeriods = pendingPeriods ?? readCanonicalClosedPeriods(nextState.closedPeriods);
+        if (!options.replacement) mergeLatestAuditEvents();
+        recordAuditEvent(reason, nextState);
+        recordLocalBackup(backups, reason, nextState);
+        values[STORAGE_KEY] = JSON.stringify(nextState);
+        values[CLOSED_PERIODS_KEY] = JSON.stringify(nextState.closedPeriods);
+        values[BACKUP_KEY] = JSON.stringify(backups.slice(0, MAX_LOCAL_BACKUPS));
+        if (options.replacement) {
+          values[STATE_REPLACEMENT_KEY] = cryptoId();
+          delete values[EMAIL_AUDIT_KEY];
+          delete values[UTILITY_DRAFTS_KEY];
+        }
+
+        const utilityUpdates = new Map(pendingUtilityInputs);
+        const committed = await commitVault(base, options.replacement ? values : withUtilityInputs(values, utilityUpdates));
+        state = nextState;
+        observedLedgerValue = committed.values[STORAGE_KEY];
+        if (options.replacement) clearUtilityInputs();
+        else clearCommittedUtilityInputs(utilityUpdates);
+        observedStateReplacementToken = committed.values[STATE_REPLACEMENT_KEY] || "";
+        externalReplacementPending = false;
+        stateWriteRevision += 1;
+        renderBackupStatus();
+        renderAuditTrail();
+        renderPeriodLocks();
+        return true;
+      });
+    } catch (error) {
+      if (error.name === "LedgerConflictError") {
+        try {
+          await refreshVault();
+          reloadAfterExternalStateReplacement("Saved records changed in another tab. Reloaded the current ledger.");
+          return false;
+        } catch (refreshError) {
+          console.warn("Unable to reload the encrypted ledger.", refreshError);
+        }
+      }
+      if (!options.replacement) {
+        try {
+          state = readSavedLedger().state;
+        } catch (readError) {
+          console.warn("Unable to restore the last saved ledger in memory.", readError);
+        }
+      }
+      console.error("Unable to save Rent Ledger data.", error);
+      showToast("Encrypted save failed. Check browser storage and retry.");
       return false;
     }
-    state.closedPeriods = options.persistClosedPeriods
-      ? persistCanonicalClosedPeriods(state.closedPeriods)
-      : refreshCanonicalClosedPeriods();
-    if (!options.stateReplacement) mergeLatestAuditEvents();
-    if (options.audit !== false) recordAuditEvent(reason);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    stateWriteRevision += 1;
-    if (options.stateReplacement) publishStateReplacement(reason);
-    recordLocalBackup(reason, state);
-    renderBackupStatus();
-    renderAuditTrail();
-    renderPeriodLocks();
-    return true;
+  }
+
+  function readLocalEmailAudit(token = readStateReplacementToken(), values = vaultSnapshot.values) {
+    try {
+      const saved = JSON.parse(ledgerValue(EMAIL_AUDIT_KEY, values) || "null");
+      return saved?.token === token && Array.isArray(saved.entries) ? saved.entries : [];
+    } catch (error) {
+      console.warn("Unable to load email audit history.", error);
+      return [];
+    }
   }
 
   function mergeLatestAuditEvents() {
     try {
-      const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
-      const latestEvents = Array.isArray(stored.auditEvents) ? stored.auditEvents : [];
-      const combined = [...latestEvents, ...state.auditEvents];
-      const seenIds = new Set();
-      const seenDetails = new Set();
-      const merged = [];
-
-      combined.forEach((event) => {
-        const id = String(event?.id || "").trim();
-        const detailKey = [event?.createdAt || event?.timestamp || "", event?.type || "state", event?.message || event?.reason || ""]
-          .map((value) => String(value))
-          .join("|");
-        if (id ? seenIds.has(id) : seenDetails.has(detailKey)) return;
-        if (id) {
-          seenIds.add(id);
-        } else {
-          seenDetails.add(detailKey);
-        }
-        merged.push(event);
-      });
-
-      merged.sort((a, b) =>
-        String(b?.createdAt || b?.timestamp || "").localeCompare(String(a?.createdAt || a?.timestamp || ""))
-      );
-      state.auditEvents = normalizeAuditEvents(merged);
+      const stored = JSON.parse(ledgerValue(STORAGE_KEY) || "{}");
+      state.auditEvents = mergeAuditEvents(stored.auditEvents, readLocalEmailAudit(), state.auditEvents);
     } catch (error) {
       console.warn("Unable to merge the latest audit trail before saving.", error);
     }
   }
 
-  function exportBackup() {
-    refreshCanonicalClosedPeriods();
-    const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `rent-ledger-backup-${timestampForFile(new Date())}.json`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-    showToast("Backup exported.");
+  function mergeAuditEvents(...sources) {
+    const seenIds = new Set();
+    const seenDetails = new Set();
+    const merged = [];
+
+    for (const events of sources) {
+      if (!Array.isArray(events)) continue;
+      for (const event of events) {
+        const id = String(event?.id || "").trim();
+        const detailKey = [event?.createdAt || event?.timestamp || "", event?.type || "state", event?.message || event?.reason || ""]
+          .map((value) => String(value))
+          .join("|");
+        if (id ? seenIds.has(id) : seenDetails.has(detailKey)) continue;
+        if (id) seenIds.add(id);
+        else seenDetails.add(detailKey);
+        merged.push(event);
+      }
+    }
+
+    merged.sort((a, b) =>
+      String(b?.createdAt || b?.timestamp || "").localeCompare(String(a?.createdAt || a?.timestamp || ""))
+    );
+    return normalizeAuditEvents(merged);
+  }
+
+  async function exportBackup() {
+    try {
+      await localWrite;
+      const saved = readSavedLedger(await refreshVault()).state;
+      downloadTextFile(`rent-ledger-backup-${timestampForFile(new Date())}.json`, JSON.stringify(saved, null, 2), "application/json");
+      showToast("Backup exported.");
+    } catch (error) {
+      console.warn("Unable to read the ledger for export.", error);
+      showToast("The browser backup could not be exported. Check browser storage and retry.");
+    }
   }
 
   function exportInvoiceCsv() {
@@ -3309,6 +4843,7 @@
         "Balance",
         "Drive PDF",
         "Updated At",
+        "Property",
       ],
     ];
     sortInvoicesByNewest(state.invoices).forEach((invoice) => {
@@ -3328,6 +4863,7 @@
         moneyCsvCell(calculateTotal(invoice)),
         invoice.drivePdfFileName || "",
         invoice.updatedAt || "",
+        invoice.propertyName || "",
       ]);
     });
     downloadTextFile(`rent-ledger-invoices-${timestampForFile(new Date())}.csv`, toCsv(rows), "text/csv");
@@ -3370,6 +4906,7 @@
   }
 
   function exportAuditCsv() {
+    mergeLatestAuditEvents();
     const rows = [["Created At", "Type", "Message", "Tenant Count", "Invoice Count"]];
     normalizeAuditEvents(state.auditEvents).forEach((event) => {
       rows.push([
@@ -3414,7 +4951,7 @@
     URL.revokeObjectURL(url);
   }
 
-  function recordAuditEvent(reason = "Saved data") {
+  function recordAuditEvent(reason, ledger) {
     const message = String(reason || "Saved data").trim();
     if (!message) return;
     const event = {
@@ -3422,15 +4959,16 @@
       createdAt: new Date().toISOString(),
       type: auditTypeForReason(message),
       message,
-      tenantCount: state.tenants.length,
-      invoiceCount: state.invoices.length,
+      tenantCount: ledger.tenants.length,
+      invoiceCount: ledger.invoices.length,
     };
-    state.auditEvents = [event, ...normalizeAuditEvents(state.auditEvents)].slice(0, MAX_AUDIT_EVENTS);
+    ledger.auditEvents = [event, ...normalizeAuditEvents(ledger.auditEvents)].slice(0, MAX_AUDIT_EVENTS);
   }
 
   function auditTypeForReason(reason) {
     const lower = String(reason || "").toLowerCase();
     if (lower.includes("delete")) return "delete";
+    if (lower.includes("email")) return "email";
     if (lower.includes("payment") || lower.includes("paid") || lower.includes("reopened")) return "payment";
     if (lower.includes("import") || lower.includes("loaded") || lower.includes("restored")) return "import";
     if (lower.includes("drive")) return "drive";
@@ -3492,7 +5030,7 @@
       .join("");
   }
 
-  function lockCurrentCycle() {
+  async function lockCurrentCycle() {
     refreshCanonicalClosedPeriods();
     const summary = currentCycleSummary();
     const periods = cycleLockPeriods(summary);
@@ -3516,7 +5054,7 @@
     }
 
     if (
-      !saveState(`Locked billing period${added.length === 1 ? "" : "s"} ${added.join(" and ")}`, {
+      !await saveState(`Locked billing period${added.length === 1 ? "" : "s"} ${added.join(" and ")}`, {
         persistClosedPeriods: true,
       })
     ) {
@@ -3526,7 +5064,7 @@
     showToast(`Locked ${added.join(" and ")}.`);
   }
 
-  function unlockCurrentCycle() {
+  async function unlockCurrentCycle() {
     refreshCanonicalClosedPeriods();
     const summary = currentCycleSummary();
     const lockedKeys = new Set(
@@ -3558,7 +5096,7 @@
     }
     state.closedPeriods = normalizeClosedPeriods(state.closedPeriods).filter((period) => !lockedKeys.has(period.normalized));
     if (
-      !saveState(
+      !await saveState(
         `Unlocked billing period${removedPeriods.length === 1 ? "" : "s"} ${removedPeriods
           .map((period) => period.label)
           .join(" and ")}`,
@@ -3577,7 +5115,7 @@
     unlockPeriod(unlockButton.dataset.unlockPeriod);
   }
 
-  function unlockPeriod(normalizedPeriod) {
+  async function unlockPeriod(normalizedPeriod) {
     refreshCanonicalClosedPeriods();
     const lockKey = periodLockKey(normalizedPeriod);
     const lockedPeriod = normalizeClosedPeriods(state.closedPeriods).find((period) => period.normalized === lockKey);
@@ -3601,7 +5139,7 @@
     state.closedPeriods = normalizeClosedPeriods(state.closedPeriods).filter(
       (period) => period.normalized !== lockedPeriod.normalized
     );
-    if (!saveState(`Unlocked billing period ${lockedPeriod.label}`, { persistClosedPeriods: true })) return;
+    if (!await saveState(`Unlocked billing period ${lockedPeriod.label}`, { persistClosedPeriods: true })) return;
     renderAll();
     showToast(`${lockedPeriod.label} unlocked.`);
   }
@@ -3779,14 +5317,14 @@
     try {
       if (!(await ensureDriveAccess(actionLabel))) return false;
       const saveArtifacts = async () => {
-        if (!prepareCurrentStateForDriveUpload()) return null;
+        if (!await prepareCurrentStateForDriveUpload()) return null;
         const plural = invoiceList.length === 1 ? "" : "s";
         renderDriveStatus(`Uploading app data and invoice PDF${plural} to Drive...`);
         if (!(await uploadDriveStateWithCurrentData())) return null;
         const transactionRevision = stateWriteRevision;
         const uploadedArtifacts = [];
         for (const invoice of invoiceList) {
-          if (!prepareCurrentStateForDriveUpload()) return null;
+          if (!await prepareCurrentStateForDriveUpload()) return null;
           if (stateWriteRevision !== transactionRevision) {
             renderDriveStatus("Drive PDF upload stopped because saved data changed during the batch.");
             return null;
@@ -3798,7 +5336,7 @@
           }
           const fingerprint = invoiceArtifactFingerprint(currentInvoice);
           const file = await uploadInvoicePdf(currentInvoice, createInvoicePdfBlob(currentInvoice));
-          if (!prepareCurrentStateForDriveUpload()) return null;
+          if (!await prepareCurrentStateForDriveUpload()) return null;
           const latestInvoice = state.invoices.find((item) => item.id === invoice.id);
           if (
             stateWriteRevision !== transactionRevision ||
@@ -3823,7 +5361,7 @@
         uploadedArtifacts.forEach((artifact) =>
           markInvoiceDriveSaved(artifact.id, artifact.file, { write: false, updateDraft: false })
         );
-        if (!writeLocalState(invoiceList.length === 1 ? "Saved invoice to Drive" : "Saved invoices to Drive")) {
+        if (!await writeLocalState(invoiceList.length === 1 ? "Saved invoice to Drive" : "Saved invoices to Drive")) {
           renderDriveStatus("Drive PDF upload finished, but newer replacement data was kept locally.");
           return null;
         }
@@ -3848,7 +5386,7 @@
             clearedMetadata = true;
           });
           if (clearedMetadata) {
-            if (!writeLocalState("Cleared stale Drive PDF metadata after a concurrent change")) return null;
+            if (!await writeLocalState("Cleared stale Drive PDF metadata after a concurrent change")) return null;
             await uploadDriveStateWithCurrentData();
           }
           renderDriveStatus("Drive PDF upload stopped because invoice data changed before the batch finished.");
@@ -3880,6 +5418,7 @@
 
   async function loadStateFromDrive() {
     saveDriveSettings(false);
+    const checkpoint = captureLedgerCheckpoint();
     if (!window.confirm("Load Rent Ledger data from Google Drive and replace this browser's local data?")) {
       return;
     }
@@ -3899,37 +5438,28 @@
           return;
         }
 
-        if (!(await importDriveStateFile(file))) {
+        if (!(await importDriveStateFile(file, driveApi, checkpoint))) {
           renderDriveStatus("Drive load stopped because newer local data was kept.");
           showToast("Google Drive load was not applied.");
           return;
         }
-        fillLandlordForm();
-        fillTenantForm(selectedTenantId);
-        renderAll();
         renderDriveStatus("Loaded from Google Drive.");
         showToast("Loaded from Google Drive.");
       } catch (error) {
         console.error(error);
-        renderDriveStatus("Drive load failed.");
-        showToast("Google Drive load failed.");
+        const message = error.message === INVALID_BACKUP_MESSAGE ? error.message : "Google Drive load failed.";
+        renderDriveStatus(message);
+        showToast(message);
       }
     };
 
     await withDriveStateLock(load);
   }
 
-  async function importDriveStateFile(file, fetchDriveState = driveApi) {
+  async function importDriveStateFile(file, fetchDriveState = driveApi, checkpoint = captureLedgerCheckpoint()) {
     const imported = await fetchDriveState(`/drive/v3/files/${encodeURIComponent(file.id)}?alt=media`);
-    refreshCanonicalClosedPeriods();
-    recordLocalBackup("Before Drive load", state);
-    state = normalizeState(imported);
-    selectedTenantId = firstActiveTenantId() || "";
-    selectedInvoiceId = "";
-    draft = createBlankInvoice(selectedTenantId);
-    cycleUtilityCalculation = normalizeUtilityCalculation(draft.utilityCalculation);
-    const stateSaved = saveState("Loaded from Google Drive", { persistClosedPeriods: true, stateReplacement: true });
-    if (!stateSaved) return false;
+    const replacement = readFullBackup(imported);
+    if (!await replaceLedgerState(replacement, checkpoint, "Before Drive load", "Loaded from Google Drive")) return false;
 
     appSettings.driveStateFileId = file.id;
     appSettings.driveStateModifiedTime = file.modifiedTime || "";
@@ -3954,7 +5484,7 @@
   }
 
   async function uploadDriveStateWithCurrentData(replacementRetry = 0, options = {}) {
-    if (!prepareCurrentStateForDriveUpload()) return false;
+    if (!await prepareCurrentStateForDriveUpload()) return false;
     const folderId = await ensureDriveFolder();
     let fileId = appSettings.driveStateFileId;
     if (!fileId) {
@@ -3962,9 +5492,10 @@
       fileId = existing?.id || "";
     }
 
-    if (!prepareCurrentStateForDriveUpload()) return false;
+    if (!await prepareCurrentStateForDriveUpload()) return false;
     refreshCanonicalClosedPeriods();
     const uploadedStateRevision = stateWriteRevision;
+    mergeLatestAuditEvents();
     const body = JSON.stringify(state, null, 2);
     if (fileId) {
       const metadata = await getDriveFileMetadata(fileId);
@@ -4003,15 +5534,20 @@
     const replacementPending = stateReplacementIsPending();
     const stateChanged = stateWriteRevision !== uploadedStateRevision;
     if (!replacementPending && !stateChanged) return true;
-    if (replacementPending) prepareCurrentStateForDriveUpload();
+    if (replacementPending) await prepareCurrentStateForDriveUpload();
     if (replacementRetry >= 2) return false;
     return uploadDriveStateWithCurrentData(replacementRetry + 1, options);
   }
 
-  function prepareCurrentStateForDriveUpload() {
-    if (!stateReplacementIsPending()) return true;
-    reloadAfterExternalStateReplacement();
-    renderDriveStatus("Drive upload stopped because data was replaced in another tab.");
+  async function prepareCurrentStateForDriveUpload() {
+    await localWrite;
+    await refreshVault();
+    const replaced = stateReplacementIsPending();
+    if (!replaced && !ledgerDataChanged()) return true;
+    reloadAfterExternalStateReplacement("Saved records changed in another tab. Reloaded the current ledger.");
+    renderDriveStatus(replaced
+      ? "Drive upload stopped because data was replaced in another tab."
+      : "Drive upload stopped because saved records changed in another tab.");
     return false;
   }
 
@@ -4297,6 +5833,7 @@
     doc.y = pdfSummary(doc.commands, 390, summaryY - 18, "Balance due", formatMoney(totalDue), true) - 12;
 
     const footerBlocks = [];
+    if (invoice.propertyName) footerBlocks.push({ title: "PROPERTY", body: invoice.propertyName });
     if (invoiceAllowsUtility(invoiceType) && utilityDetails.hasTotal) {
       footerBlocks.push({
         title: "UTILITY CALCULATION",
@@ -4547,6 +6084,41 @@
     return pdf;
   }
 
+  function captureLedgerCheckpoint() {
+    return {
+      data: ledgerValue(STORAGE_KEY),
+      periods: ledgerValue(CLOSED_PERIODS_KEY),
+      token: readStateReplacementToken(),
+      draftRevision: draftEditRevision,
+    };
+  }
+
+  function ledgerMatchesCheckpoint(checkpoint) {
+    return (
+      ledgerValue(STORAGE_KEY) === checkpoint.data &&
+      ledgerValue(CLOSED_PERIODS_KEY) === checkpoint.periods &&
+      readStateReplacementToken() === checkpoint.token &&
+      draftEditRevision === checkpoint.draftRevision
+    );
+  }
+
+  async function replaceLedgerState(replacement, checkpoint, backupReason, reason) {
+    if (!await writeLocalState(reason, {
+      persistClosedPeriods: true,
+      replacement,
+      checkpoint,
+      beforeReason: backupReason,
+    })) return false;
+
+    resetLedgerForms();
+    return true;
+  }
+
+  function stopStaleReplacement() {
+    showToast("Local data changed while the replacement was pending. Review it before trying again.");
+    return false;
+  }
+
   function importBackup(event) {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -4562,15 +6134,15 @@
             return;
           }
           refreshCanonicalClosedPeriods();
-          recordLocalBackup("Before tenant import", state);
           state = normalizeState({
             ...state,
             tenants: mergeImportedTenants(currentImportBaseTenants(), tenantImport),
           });
+          clearInvoiceDraft();
           selectedTenantId = firstActiveTenantId() || "";
           selectedInvoiceId = "";
           draft = createBlankInvoice(selectedTenantId);
-          if (!saveState("Imported tenants")) return;
+          if (!await saveState("Imported tenants", { beforeReason: "Before tenant import" })) return;
           fillLandlordForm();
           fillTenantForm(selectedTenantId);
           renderAll();
@@ -4578,26 +6150,17 @@
           return;
         }
 
-        if (!window.confirm("Import this backup and replace local Rent Ledger data?")) {
-          event.target.value = "";
-          return;
-        }
-        await withDriveStateLock(() => {
-          refreshCanonicalClosedPeriods();
-          recordLocalBackup("Before import", state);
-          state = normalizeState(imported);
-          selectedTenantId = firstActiveTenantId() || "";
-          selectedInvoiceId = "";
-          draft = createBlankInvoice(selectedTenantId);
-          saveState("Imported backup", { persistClosedPeriods: true, stateReplacement: true });
-          fillLandlordForm();
-          fillTenantForm(selectedTenantId);
-          renderAll();
+        const replacement = readFullBackup(imported);
+        const checkpoint = captureLedgerCheckpoint();
+        if (!window.confirm("Import this backup and replace local Rent Ledger data?")) return;
+        await withDriveStateLock(async () => {
+          if (!await replaceLedgerState(replacement, checkpoint, "Before import", "Imported backup")) return;
+          queueDriveSync("Imported backup");
           showToast("Backup imported.");
         });
       } catch (error) {
         console.error(error);
-        showToast("Backup import failed.");
+        showToast(error.message === INVALID_BACKUP_MESSAGE ? error.message : "Backup import failed.");
       } finally {
         event.target.value = "";
       }
@@ -4627,7 +6190,27 @@
   }
 
   function isFullStateBackup(value) {
-    return Boolean(value?.landlord || value?.invoices);
+    return Boolean(value && typeof value === "object" &&
+      (Object.hasOwn(value, "landlord") || Object.hasOwn(value, "invoices")));
+  }
+
+  function readFullBackup(value) {
+    const backup = typeof value === "string" ? JSON.parse(value) : value;
+    const isRecord = (entry) => entry && typeof entry === "object" && !Array.isArray(entry);
+    const hasId = (entry) => isRecord(entry) && typeof entry.id === "string" && entry.id.trim();
+    if (
+      !isRecord(backup) ||
+      !isRecord(backup.landlord) ||
+      !Array.isArray(backup.tenants) ||
+      !backup.tenants.every((tenant) => hasId(tenant) && typeof tenant.name === "string" && tenant.name.trim()) ||
+      !Array.isArray(backup.invoices) ||
+      !backup.invoices.every((invoice) => hasId(invoice) && typeof invoice.tenantId === "string" && invoice.tenantId.trim()) ||
+      new Set(backup.tenants.map((tenant) => tenant.id)).size !== backup.tenants.length ||
+      new Set(backup.invoices.map((invoice) => invoice.id)).size !== backup.invoices.length
+    ) {
+      throw new Error(INVALID_BACKUP_MESSAGE);
+    }
+    return normalizeState(backup);
   }
 
   function looksLikeTenantRecord(value) {
@@ -4652,7 +6235,8 @@
       phone: formatPhoneNumber(value.phone),
       rent: toNumber(value.rent),
       securityDeposit: toNumber(value.securityDeposit),
-      utilityUnits: toNumber(value.utilityUnits || value.occupancyUnits || 1),
+      utilityUnits: toNumber(value.utilityUnits ?? value.occupancyUnits ?? 1),
+      propertyId: value.propertyId || undefined,
       excludeUtilities: hasExcludeUtilities ? Boolean(value.excludeUtilities) : undefined,
       active: Object.prototype.hasOwnProperty.call(value, "active") ? Boolean(value.active) : true,
       payments,
@@ -4703,6 +6287,7 @@
           email: tenant.email || existing.email || "",
           phone: tenant.phone || formatPhoneNumber(existing.phone) || "",
           unit: tenant.unit || existing.unit || "",
+          propertyId: tenant.propertyId || existing.propertyId,
           securityDeposit: tenant.securityDeposit || existing.securityDeposit || 0,
           excludeUtilities: hasImportedUtilityExclusion ? tenant.excludeUtilities : Boolean(existing.excludeUtilities),
         };
@@ -4725,35 +6310,32 @@
     return tenant?.name === "Sample Tenant" && tenant?.email === "tenant@example.com" && toNumber(tenant?.rent) === 1450;
   }
 
-  async function restoreLatestBackup() {
-    const backups = loadLocalBackups();
-    const latest = backups[0];
-    if (!latest) {
-      showToast("No local backup is available.");
+  async function restoreSelectedBackup() {
+    const selected = loadLocalBackups().find((backup) => backup.id === els.backupSnapshot.value);
+    if (!selected) {
+      showToast("Choose a local backup to restore.");
+      renderBackupStatus();
       return;
     }
-    const label = formatDateTime(latest.timestamp);
-    if (!window.confirm(`Restore the latest local backup from ${label}?`)) return;
-    await withDriveStateLock(() => {
-      refreshCanonicalClosedPeriods();
-      recordLocalBackup("Before local restore", state);
-      state = normalizeState(latest.data);
-      selectedTenantId = firstActiveTenantId() || "";
-      selectedInvoiceId = "";
-      draft = createBlankInvoice(selectedTenantId);
-      cycleUtilityCalculation = normalizeUtilityCalculation(draft.utilityCalculation);
-      saveState("Restored local backup", { persistClosedPeriods: true, stateReplacement: true });
-      fillLandlordForm();
-      fillTenantForm(selectedTenantId);
-      renderAll();
-      setView("settings");
-      showToast("Latest local backup restored.");
-    });
+    try {
+      const replacement = readFullBackup(selected.data);
+      const checkpoint = captureLedgerCheckpoint();
+      const label = formatDateTime(selected.timestamp);
+      if (!window.confirm(`Restore "${selected.reason || "Saved"}" from ${label} and replace the local ledger?`)) return;
+      await withDriveStateLock(async () => {
+        if (!await replaceLedgerState(replacement, checkpoint, "Before local restore", "Restored local backup")) return;
+        queueDriveSync("Restored local backup");
+        showToast("Selected local backup restored.");
+      });
+    } catch (error) {
+      console.error(error);
+      showToast("Local backup restore failed.");
+    }
   }
 
   function loadLocalBackups() {
     try {
-      const parsed = JSON.parse(localStorage.getItem(BACKUP_KEY) || "[]");
+      const parsed = JSON.parse(ledgerValue(BACKUP_KEY) || "[]");
       return Array.isArray(parsed) ? parsed.filter((item) => item?.data) : [];
     } catch (error) {
       console.warn("Unable to load Rent Ledger backup history.", error);
@@ -4761,57 +6343,73 @@
     }
   }
 
-  function recordLocalBackup(reason, snapshot) {
-    try {
-      const backups = loadLocalBackups();
-      const data = normalizeState(snapshot);
-      const latestData = backups[0]?.data ? JSON.stringify(normalizeState(backups[0].data)) : "";
-      const currentData = JSON.stringify(data);
-      if (latestData === currentData && backups[0]?.reason === reason) return;
-      backups.unshift({
-        id: cryptoId(),
-        timestamp: new Date().toISOString(),
-        reason,
-        data,
-      });
-      localStorage.setItem(BACKUP_KEY, JSON.stringify(backups.slice(0, MAX_LOCAL_BACKUPS)));
-    } catch (error) {
-      console.warn("Unable to write Rent Ledger backup history.", error);
-    }
+  function recordLocalBackup(backups, reason, snapshot) {
+    const data = normalizeState(snapshot);
+    const latestData = backups[0]?.data ? JSON.stringify(normalizeState(backups[0].data)) : "";
+    if (latestData === JSON.stringify(data) && backups[0]?.reason === reason) return;
+    backups.unshift({
+      id: cryptoId(),
+      timestamp: new Date().toISOString(),
+      reason,
+      data,
+    });
   }
 
   function renderBackupStatus() {
     if (!els.backupCount || !els.backupLatest) return;
     const backups = loadLocalBackups();
+    els.exportEarlierRecords.hidden = earlierBrowserRecords().length === 0;
     els.backupCount.textContent = `${backups.length} local backup${backups.length === 1 ? "" : "s"}`;
     els.backupLatest.textContent = backups[0]
       ? `${backups[0].reason || "Saved"} - ${formatDateTime(backups[0].timestamp)}`
       : "No backup yet";
-    if (els.restoreLatestBackup) {
-      els.restoreLatestBackup.disabled = backups.length === 0;
-    }
+    const selected = els.backupSnapshot.value;
+    els.backupSnapshot.replaceChildren(
+      new Option("Choose a local backup", ""),
+      ...backups.filter((backup) => backup.id).map((backup) => {
+        const count = backup.data.invoices?.length ?? 0;
+        return new Option(`${backup.reason || "Saved"} · ${formatDateTime(backup.timestamp)} · ${count} invoice${count === 1 ? "" : "s"}`, backup.id);
+      })
+    );
+    if (backups.some((backup) => backup.id === selected)) els.backupSnapshot.value = selected;
+    els.restoreLatestBackup.disabled = !els.backupSnapshot.value;
   }
 
   function normalizeState(value) {
     const landlord = { ...defaultState.landlord, ...(value?.landlord || {}) };
+    const properties = normalizeProperties(value?.properties);
     landlord.phone = formatPhoneNumber(landlord.phone);
     return {
       landlord,
-      tenants: Array.isArray(value?.tenants) ? value.tenants.map(normalizeTenant) : [],
+      properties,
+      tenants: Array.isArray(value?.tenants) ? value.tenants.map((tenant) => normalizeTenant(tenant, properties)) : [],
       invoices: Array.isArray(value?.invoices) ? value.invoices.map(normalizeInvoice) : [],
       closedPeriods: normalizeClosedPeriods(value?.closedPeriods),
       auditEvents: normalizeAuditEvents(value?.auditEvents),
     };
   }
 
-  function normalizeTenant(tenant) {
+  function normalizeProperties(properties) {
+    const byId = new Map();
+    if (Array.isArray(properties)) {
+      properties.forEach((property) => {
+        const id = String(property?.id || "").trim();
+        const name = String(property?.name || "").trim();
+        if (id && name && !byId.has(id)) byId.set(id, { id, name });
+      });
+    }
+    return byId.size ? [...byId.values()] : [{ ...DEFAULT_PROPERTY }];
+  }
+
+  function normalizeTenant(tenant, properties) {
     return {
       ...tenant,
+      propertyId: properties.some((property) => property.id === tenant?.propertyId) ? tenant.propertyId : properties[0].id,
       phone: formatPhoneNumber(tenant?.phone),
       active: tenant?.active === false ? false : true,
       excludeUtilities: Boolean(tenant?.excludeUtilities),
       securityDeposit: toNumber(tenant?.securityDeposit),
-      utilityUnits: toNumber(tenant?.utilityUnits || 1),
+      utilityUnits: toNumber(tenant?.utilityUnits ?? 1),
       utilities: toNumber(tenant?.utilities),
     };
   }
@@ -4883,6 +6481,10 @@
         message: String(event?.message || event?.reason || "Saved data"),
         tenantCount: Number.isFinite(Number(event?.tenantCount)) ? Number(event.tenantCount) : 0,
         invoiceCount: Number.isFinite(Number(event?.invoiceCount)) ? Number(event.invoiceCount) : 0,
+        ...(event?.emailPurpose ? { emailPurpose: String(event.emailPurpose) } : {}),
+        ...(event?.invoiceNumber ? { invoiceNumber: String(event.invoiceNumber) } : {}),
+        ...(event?.sender ? { sender: String(event.sender) } : {}),
+        ...(event?.recipient ? { recipient: String(event.recipient) } : {}),
       }))
       .filter((event) => event.message)
       .slice(0, MAX_AUDIT_EVENTS);
@@ -4890,45 +6492,21 @@
 
   function registerServiceWorker() {
     if (!("serviceWorker" in navigator) || location.protocol === "file:") return;
-    let isRefreshing = false;
-
-    navigator.serviceWorker.addEventListener("controllerchange", () => {
-      if (isRefreshing) return;
-      isRefreshing = true;
-      try {
-        if (sessionStorage.getItem(APP_REFRESH_KEY)) return;
-        sessionStorage.setItem(APP_REFRESH_KEY, "1");
-      } catch (error) {
-        console.warn("Unable to record app refresh state.", error);
-      }
-      window.location.reload();
-    });
-
     navigator.serviceWorker
       .register("sw.js", { updateViaCache: "none" })
       .then((registration) => {
-        activateWaitingServiceWorker(registration.waiting);
-        registration.update().catch((error) => {
-          console.warn("Service worker update check failed.", error);
-        });
+        const announceUpdate = () => showToast("Update ready. Save your work, then close and reopen Rent Ledger.");
+        if (registration.waiting && navigator.serviceWorker.controller) announceUpdate();
         registration.addEventListener("updatefound", () => {
-          const installingWorker = registration.installing;
-          if (!installingWorker) return;
-          installingWorker.addEventListener("statechange", () => {
-            if (installingWorker.state === "installed" && navigator.serviceWorker.controller) {
-              activateWaitingServiceWorker(installingWorker);
-            }
+          const worker = registration.installing;
+          worker?.addEventListener("statechange", () => {
+            if (worker.state === "installed" && navigator.serviceWorker.controller) announceUpdate();
           });
         });
       })
       .catch((error) => {
         console.warn("Service worker registration failed.", error);
       });
-  }
-
-  function activateWaitingServiceWorker(worker) {
-    if (!worker) return;
-    worker.postMessage({ type: "SKIP_WAITING" });
   }
 
   function nextInvoiceNumber(invoiceType = "rent", rentCycleDate = currentRentCycleDate()) {
@@ -5117,12 +6695,19 @@
     return escapeHtml(value).replace(/`/g, "&#096;");
   }
 
-  if (window.__RENT_LEDGER_ENABLE_TEST_HOOKS__) {
+  if (window.__RENT_LEDGER_ENABLE_TEST_HOOKS__ === true &&
+    ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)) {
     window.__rentLedgerTest = {
+      readLedgerValue: (key) => state ? ledgerValue(key) : null,
+      buildGmailRawMessage,
+      buildInvoiceEmail,
       createInvoicePdfBlob,
       currentCycleSummary,
+      emailPurposeForInvoice,
       importDriveStateFile,
       invoiceArtifactFingerprint,
+      openEmailDialog,
+      sendInvoiceEmail,
       withDriveStateLock,
     };
   }

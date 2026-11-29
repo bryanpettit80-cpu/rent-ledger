@@ -1,5 +1,8 @@
+import { evaluateLedger, openTestPage, reloadTestPage } from "./vault-test-helpers.mjs";
 import { readFileSync } from "node:fs";
 import { chromium } from "playwright";
+import { runLedgerRegressions } from "./ledger-regressions.mjs";
+import { runEncryptionRegressions } from "./encrypted-ledger-regressions.mjs";
 
 const baseUrl = process.env.RENT_LEDGER_URL || "http://127.0.0.1:4173/";
 const appVersion = readFileSync("app.js", "utf8").match(/const APP_VERSION = "([^"]+)"/)?.[1];
@@ -23,6 +26,84 @@ const failures = [];
 
 function assert(condition, message) {
   if (!condition) failures.push(message);
+}
+
+function decodeBase64Url(value) {
+  const normalized = String(value || "").replace(/-/g, "+").replace(/_/g, "/");
+  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
+  return Buffer.from(padded, "base64");
+}
+
+function mimeHeaderValue(source, name) {
+  const headerBlock = String(source || "").split(/\r?\n\r?\n/, 1)[0].replace(/\r?\n[ \t]+/g, " ");
+  const match = headerBlock.match(new RegExp(`^${name}:\\s*(.+)$`, "im"));
+  return match?.[1]?.trim() || "";
+}
+
+function decodeMimeHeader(value) {
+  const encodedWords = [...String(value || "").matchAll(/=\?UTF-8\?B\?([^?]+)\?=/gi)];
+  if (!encodedWords.length) return String(value || "");
+  return encodedWords.map((match) => Buffer.from(match[1], "base64").toString("utf8")).join("");
+}
+
+function decodeQuotedPrintable(value) {
+  const bytes = [];
+  const source = String(value || "").replace(/=\r?\n/g, "");
+  for (let index = 0; index < source.length; index += 1) {
+    const pair = source.slice(index + 1, index + 3);
+    if (source[index] === "=" && /^[0-9A-F]{2}$/i.test(pair)) {
+      bytes.push(Number.parseInt(pair, 16));
+      index += 2;
+    } else {
+      bytes.push(...Buffer.from(source[index], "utf8"));
+    }
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+function decodeMimePartBody(part) {
+  const source = String(part || "");
+  const body = source.replace(/^[\s\S]*?\r?\n\r?\n/, "");
+  const encoding = mimeHeaderValue(source, "Content-Transfer-Encoding").toLowerCase();
+  if (encoding === "base64") return Buffer.from(body.replace(/\s/g, ""), "base64").toString("utf8");
+  if (encoding === "quoted-printable") return decodeQuotedPrintable(body);
+  return body;
+}
+
+function textBodyFromMime(source) {
+  const contentType = mimeHeaderValue(source, "Content-Type");
+  const boundary = contentType.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i)?.slice(1).find(Boolean);
+  if (!boundary) return decodeMimePartBody(source).trim();
+  const textPart = String(source)
+    .split(`--${boundary}`)
+    .find((part) => /^Content-Type:\s*text\/plain\b/im.test(part));
+  return decodeMimePartBody(textPart || "").trim();
+}
+
+function pdfAttachmentsFromMime(source) {
+  const contentType = mimeHeaderValue(source, "Content-Type");
+  const boundary = contentType.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i)?.slice(1).find(Boolean);
+  if (!boundary) return [];
+  return String(source)
+    .split(`--${boundary}`)
+    .filter((part) => /^Content-Type:\s*application\/pdf\b/im.test(part))
+    .map((part) => {
+      const body = part.replace(/^[\s\S]*?\r?\n\r?\n/, "").replace(/\s/g, "");
+      const disposition = mimeHeaderValue(part, "Content-Disposition");
+      const encodedFilename = disposition.match(/filename\*=UTF-8''([^;\s]+)/i)?.[1] || "";
+      let filename = disposition.match(/filename=(?:"([^"]+)"|([^;\s]+))/i)?.slice(1).find(Boolean) || "";
+      if (encodedFilename) {
+        try {
+          filename = decodeURIComponent(encodedFilename);
+        } catch {
+          filename = encodedFilename;
+        }
+      }
+      return {
+        filename,
+        bytes: Buffer.from(body, "base64"),
+      };
+    });
 }
 
 function monthLabel(date) {
@@ -132,6 +213,665 @@ function makeSmokeInvoice({
   };
 }
 
+async function runEmailSmokeTests() {
+  const emailContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    deviceScaleFactor: 3,
+    serviceWorkers: "block",
+  });
+  const gmailRequests = [];
+  const userinfoRequests = [];
+  let gmailResponse = { status: 200, body: JSON.stringify({ id: "gmail-message-1", threadId: "gmail-thread-1" }) };
+  let holdGmailResponse;
+
+  await emailContext.addInitScript((version) => {
+    window.__RENT_LEDGER_ENABLE_TEST_HOOKS__ = true;
+    window.__RENT_LEDGER_EMAIL_TEST_ORIGIN__ = window.location.origin;
+    window.__rentLedgerEmailMock = {
+      mode: "success",
+      tokenRequests: [],
+      token: "email-test-access-token",
+    };
+    window.google = {
+      accounts: {
+        oauth2: {
+          initTokenClient(configuration) {
+            const client = {
+              callback: configuration.callback,
+              requestAccessToken(options = {}) {
+                window.__rentLedgerEmailMock.tokenRequests.push({
+                  scope: configuration.scope || "",
+                  prompt: options.prompt || "",
+                });
+                const response =
+                  window.__rentLedgerEmailMock.mode === "success"
+                    ? { access_token: window.__rentLedgerEmailMock.token, expires_in: 3600 }
+                    : { error: "access_denied" };
+                setTimeout(() => client.callback(response), 0);
+              },
+            };
+            return client;
+          },
+        },
+      },
+    };
+    sessionStorage.setItem(`rent-ledger:splash-seen:${version}`, "true");
+    sessionStorage.setItem(`rent-ledger:refreshed:${version}`, "1");
+  }, appVersion);
+
+  await emailContext.route("**/sw.js", (route) => route.abort());
+  await emailContext.route("https://www.googleapis.com/oauth2/v3/userinfo**", async (route) => {
+    userinfoRequests.push({
+      authorization: route.request().headers().authorization || "",
+    });
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ email: "owner@example.com", verified_email: true }),
+    });
+  });
+  await emailContext.route("https://gmail.googleapis.com/gmail/v1/users/me/messages/send**", async (route) => {
+    const request = route.request();
+    let payload = {};
+    try {
+      payload = request.postDataJSON();
+    } catch {
+      payload = {};
+    }
+    gmailRequests.push({
+      authorization: request.headers().authorization || "",
+      payload,
+    });
+    const pendingResponse = holdGmailResponse;
+    await new Promise((resolve) => setTimeout(resolve, 75));
+    if (pendingResponse) await pendingResponse;
+    await route.fulfill({
+      status: gmailResponse.status,
+      contentType: "application/json",
+      body: gmailResponse.body,
+    });
+  });
+
+  const emailPage = await emailContext.newPage();
+  const emailPageErrors = [];
+  emailPage.on("pageerror", (error) => emailPageErrors.push(error?.stack || error?.message || String(error)));
+
+  const fixtureState = makeSmokeState({
+    landlordName: "Ledger Manager",
+    invoices: [
+      makeSmokeInvoice({
+        id: "email-open",
+        tenantId: "andrew",
+        invoiceType: "rent",
+        invoiceNumber: "RNT-2099-01-0001",
+        billingPeriod: "January 2099",
+        amount: 850,
+        issueDate: "2099-01-01",
+        dueDate: "2099-01-15",
+        updatedAt: "2026-07-29T12:00:00.000Z",
+      }),
+      makeSmokeInvoice({
+        id: "email-partial",
+        tenantId: "andrew",
+        invoiceType: "rent",
+        invoiceNumber: "RNT-2099-01-0002",
+        billingPeriod: "January 2099",
+        amount: 900,
+        status: "partial",
+        issueDate: "2099-01-01",
+        dueDate: "2099-01-15",
+        payments: [
+          {
+            id: "email-partial-payment",
+            date: "2026-07-28",
+            amount: 250,
+            method: "Partial payment",
+          },
+        ],
+        updatedAt: "2026-07-29T13:00:00.000Z",
+      }),
+      makeSmokeInvoice({
+        id: "email-paid",
+        tenantId: "andrew",
+        invoiceType: "utility",
+        invoiceNumber: "UTL-2099-01-0003",
+        billingPeriod: "January 2099",
+        amount: 300,
+        status: "paid",
+        issueDate: "2099-01-01",
+        dueDate: "2099-01-15",
+        payments: [
+          {
+            id: "email-full-payment",
+            date: "2026-07-29",
+            amount: 300,
+            method: "Full payment",
+          },
+        ],
+        updatedAt: "2026-07-29T14:00:00.000Z",
+      }),
+      makeSmokeInvoice({
+        id: "email-legacy-paid",
+        tenantId: "andrew",
+        invoiceType: "rent",
+        invoiceNumber: "RNT-2098-12-0004",
+        billingPeriod: "December 2098",
+        amount: 850,
+        status: "paid",
+        issueDate: "2098-12-01",
+        dueDate: "2098-12-15",
+        payments: [],
+        updatedAt: "2025-01-01T12:00:00.000Z",
+      }),
+    ],
+  });
+  fixtureState.landlord = {
+    ...fixtureState.landlord,
+    address: "99 Standard Signature Lane",
+    email: "owner@example.com",
+    phone: "555-0109",
+    paymentInstructions: "Pay by ACH using account ending 1234.",
+  };
+  fixtureState.tenants[0] = {
+    ...fixtureState.tenants[0],
+    name: "José Núñez",
+    email: "tenant@example.com",
+  };
+
+  const emailClientId = "123456789012-rentledgeremail.apps.googleusercontent.com";
+  const waitForGmailCount = async (expected) => {
+    for (let attempt = 0; attempt < 80 && gmailRequests.length < expected; attempt += 1) {
+      await emailPage.waitForTimeout(25);
+    }
+    return gmailRequests.length;
+  };
+  const getEmailAuditCount = (expected) => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
+    const standalone = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:email-audit:v1") || "{}");
+    const events = [...(state.auditEvents || []), ...(standalone.entries || [])];
+    const total = new Set(events.filter((event) => event.type === "email").map((event) => event.id)).size;
+    return expected === undefined ? total : total === expected;
+  };
+  const emailAuditCount = (page = emailPage) => evaluateLedger(page, getEmailAuditCount);
+  const waitForEmailAuditCount = (expected, page = emailPage) => page.waitForFunction(getEmailAuditCount, expected);
+  const closeEmailDialog = async (page = emailPage) => {
+    const dialogOpen = await page.locator("#emailDialog").evaluate((dialog) => !dialog.hidden).catch(() => false);
+    if (dialogOpen) await page.click("#emailCancel");
+  };
+  const openInvoiceEmail = async (invoiceId, purpose, page = emailPage) => {
+    const selector = `[data-email-invoice="${invoiceId}"][data-email-purpose="${purpose}"]`;
+    await page.locator(selector).first().click();
+    await page.waitForFunction(() => document.getElementById("emailDialog")?.hidden === false);
+  };
+
+  try {
+    await openTestPage(emailPage, baseUrl, { waitUntil: "networkidle" });
+    await evaluateLedger(emailPage,
+      async ({ state, version, clientId }) => {
+        await window.testLedgerStorage.clear();
+        sessionStorage.clear();
+        await window.testLedgerStorage.setItem("rent-ledger:v1", JSON.stringify(state));
+        localStorage.setItem(
+          "rent-ledger:settings:v1",
+          JSON.stringify({
+            emailGoogleClientId: clientId,
+            emailClientId: clientId,
+          })
+        );
+        sessionStorage.setItem(`rent-ledger:splash-seen:${version}`, "true");
+        sessionStorage.setItem(`rent-ledger:refreshed:${version}`, "1");
+        history.replaceState(null, "", "#settings");
+      },
+      { state: fixtureState, version: appVersion, clientId: emailClientId }
+    );
+    await reloadTestPage(emailPage, { waitUntil: "networkidle" });
+    await emailPage.locator(".email-tools details.advanced-settings").evaluate((details) => {
+      details.open = true;
+    });
+    await emailPage.fill("#emailGoogleClientId", emailClientId);
+    await emailPage.click("#connectEmail");
+    await emailPage.waitForFunction(() => /owner@example\.com/i.test(document.getElementById("emailStatus")?.textContent || ""));
+
+    const authState = await evaluateLedger(emailPage, async () => ({
+      scopes: window.__rentLedgerEmailMock.tokenRequests.map((request) => request.scope),
+      settings: localStorage.getItem("rent-ledger:settings:v1") || "",
+      storageDump: [localStorage, sessionStorage]
+        .flatMap((storage) => Object.keys(storage).map((key) => storage.getItem(key) || ""))
+        .join("\n"),
+    }));
+    assert(
+      authState.scopes.some(
+        (scope) =>
+          scope
+            .split(/\s+/)
+            .filter(Boolean)
+            .sort()
+            .join(" ") ===
+          [
+            "https://www.googleapis.com/auth/gmail.send",
+            "https://www.googleapis.com/auth/userinfo.email",
+          ]
+            .sort()
+            .join(" ")
+      ),
+      `Email OAuth must request only gmail.send and userinfo.email, got ${authState.scopes.join(" | ")}.`
+    );
+    assert(
+      userinfoRequests.some((request) => request.authorization === "Bearer email-test-access-token"),
+      "Email connection must verify the authenticated Google account with its in-memory token."
+    );
+    const savedEmailSettings = JSON.parse(authState.settings);
+    assert(
+      savedEmailSettings.emailGoogleClientId === emailClientId,
+      "Email connection must save the edited Gmail OAuth client ID."
+    );
+    assert(
+      !authState.storageDump.includes("email-test-access-token"),
+      "Email OAuth access tokens must remain in memory and never enter browser storage."
+    );
+
+    await emailPage.click('[data-view="invoices"]');
+    await emailPage.waitForFunction(() => document.querySelectorAll("#invoiceHistory .invoice-card").length === 4);
+    const invoiceActionState = await evaluateLedger(emailPage, async () => ({
+      emailActions: [...document.querySelectorAll("#invoiceHistory [data-email-invoice]")].map((button) => ({
+        text: button.textContent.trim(),
+        invoiceId: button.dataset.emailInvoice,
+        purpose: button.dataset.emailPurpose,
+      })),
+      legacyMessageActions: [...document.querySelectorAll("#invoiceHistory button")].filter(
+        (button) => button.textContent.trim() === "Message"
+      ).length,
+      unavailableEmailActions: [...document.querySelectorAll("#invoiceHistory button")].filter(
+        (button) => button.textContent.trim() === "Email unavailable" && button.disabled
+      ).length,
+    }));
+    assert(
+      invoiceActionState.emailActions.length === 3,
+      `Invoices with usable context must expose an Email action, got ${JSON.stringify(invoiceActionState)}.`
+    );
+    assert(
+      invoiceActionState.emailActions.every((action) =>
+        action.text === (action.purpose === "payment_received" ? "Receipt" : "Email")
+      ),
+      `Saved invoice actions must label payment receipts and other email contexts, got ${JSON.stringify(invoiceActionState.emailActions)}.`
+    );
+    assert(invoiceActionState.legacyMessageActions === 0, "Saved invoices must not retain clipboard-backed Message actions.");
+    assert(
+      invoiceActionState.unavailableEmailActions === 1,
+      `Legacy paid invoices without payment details must not invent a payment email, got ${JSON.stringify(
+        invoiceActionState
+      )}.`
+    );
+
+    await openInvoiceEmail("email-open", "new_invoice");
+    const newDialog = await evaluateLedger(emailPage, async () => ({
+      purpose: document.getElementById("emailPurpose")?.value,
+      from: document.getElementById("emailFrom")?.value,
+      account: document.getElementById("emailAccount")?.value,
+      to: document.getElementById("emailTo")?.value,
+      subject: document.getElementById("emailSubject")?.value,
+      body: document.getElementById("emailBody")?.value,
+      attachmentHidden: document.getElementById("emailAttachmentRow")?.hidden,
+      attachmentName: document.getElementById("emailAttachmentName")?.textContent?.trim(),
+      sendLabel: document.getElementById("emailSend")?.textContent?.trim(),
+    }));
+    assert(newDialog.purpose === "new_invoice", `Expected new invoice purpose, got ${newDialog.purpose}.`);
+    assert(newDialog.from === "owner@example.com", `Expected landlord From alias, got ${newDialog.from}.`);
+    assert(newDialog.account === "owner@example.com", `Expected authenticated Google account, got ${newDialog.account}.`);
+    assert(newDialog.to === "tenant@example.com", `Expected tenant recipient, got ${newDialog.to}.`);
+    assert(/invoice/i.test(newDialog.subject), `New invoice subject must identify the invoice, got ${newDialog.subject}.`);
+    assert(newDialog.body.includes("José"), "New invoice body must preserve UTF-8 tenant names.");
+    assert(newDialog.body.includes("$850.00"), `New invoice body must include the invoice amount, got ${newDialog.body}.`);
+    assert(
+      newDialog.body.includes("Pay by ACH using account ending 1234."),
+      "New invoice body must include the saved payment instructions."
+    );
+    assert(
+      newDialog.attachmentHidden === false && /\.pdf$/i.test(newDialog.attachmentName),
+      `New invoice review must show its PDF attachment, got ${newDialog.attachmentName}.`
+    );
+    assert(newDialog.sendLabel === "Send", `Email review must require an explicit Send click, got ${newDialog.sendLabel}.`);
+    await emailPage.focus("#emailPurpose");
+    await emailPage.keyboard.press("Shift+Tab");
+    const reverseTabTarget = await evaluateLedger(emailPage, async () => document.activeElement?.id || "");
+    await emailPage.keyboard.press("Tab");
+    const forwardTabTarget = await evaluateLedger(emailPage, async () => document.activeElement?.id || "");
+    assert(
+      reverseTabTarget === "emailSend" && forwardTabTarget === "emailPurpose",
+      `Email review must trap keyboard focus, got ${reverseTabTarget} then ${forwardTabTarget}.`
+    );
+    const reviewedSubject = `${newDialog.subject} – reviewed`;
+    const reviewedBody = newDialog.body.replace(
+      "\n\nThank you,",
+      "\n\nPlease keep this reviewed invoice for your records.\n\nThank you,"
+    );
+    await emailPage.fill("#emailSubject", reviewedSubject);
+    await emailPage.fill("#emailBody", reviewedBody);
+
+    await evaluateLedger(emailPage, async () => {
+      const send = document.getElementById("emailSend");
+      send.click();
+      send.click();
+    });
+    await waitForGmailCount(1);
+    await waitForEmailAuditCount(1);
+    assert(gmailRequests.length === 1, `Duplicate Send clicks must issue one Gmail request, got ${gmailRequests.length}.`);
+    assert(
+      (await emailAuditCount()) === 1,
+      "Successful Gmail sends must add exactly one email audit event when Send is double-clicked."
+    );
+
+    const newMime = decodeBase64Url(gmailRequests[0]?.payload?.raw).toString("utf8");
+    const newBody = textBodyFromMime(newMime).replace(/\r\n/g, "\n");
+    const newAttachments = pdfAttachmentsFromMime(newMime);
+    assert(
+      mimeHeaderValue(newMime, "From") === "<owner@example.com>",
+      "Gmail MIME must use only the reviewed From alias."
+    );
+    assert(
+      mimeHeaderValue(newMime, "To") === "<tenant@example.com>",
+      "Gmail MIME must use only the reviewed tenant recipient."
+    );
+    assert(
+      decodeMimeHeader(mimeHeaderValue(newMime, "Subject")) === reviewedSubject &&
+        mimeHeaderValue(newMime, "MIME-Version") === "1.0",
+      "Gmail raw delivery must preserve the reviewed Subject and emit MIME-Version 1.0."
+    );
+    assert(!/^Cc:/im.test(newMime) && !/^Bcc:/im.test(newMime), "Gmail MIME must not add Cc or Bcc recipients.");
+    assert(
+      gmailRequests[0]?.authorization === "Bearer email-test-access-token",
+      "Gmail send must use the in-memory email access token."
+    );
+    assert(newBody.includes("José"), "Gmail MIME must round-trip UTF-8 body text.");
+    assert(
+      newBody.includes("Please keep this reviewed invoice for your records."),
+      "Gmail MIME must preserve manual edits to the reviewed body."
+    );
+    assert(
+      /Thank you,\s*\nLedger Manager\s*$/.test(newBody) &&
+        !newBody.includes("99 Standard Signature Lane") &&
+        !newBody.includes("555-0109") &&
+        !newBody.includes("Sent from my") &&
+        !newBody.includes("Sincerely"),
+      "Invoice email bodies must use only the simple Rent Ledger sign-off."
+    );
+    assert(
+      newAttachments.length === 1 &&
+        /\.pdf$/i.test(newAttachments[0].filename) &&
+        newAttachments[0].bytes.subarray(0, 4).toString("ascii") === "%PDF",
+      "New invoice and reminder emails must attach invoice PDFs (new invoice attachment missing or invalid)."
+    );
+    await closeEmailDialog();
+
+    await openInvoiceEmail("email-open", "new_invoice");
+    await emailPage.selectOption("#emailPurpose", "payment_reminder");
+    await emailPage.waitForFunction(
+      () =>
+        document.getElementById("emailPurpose")?.value === "payment_reminder" &&
+        document.getElementById("emailAttachmentRow")?.hidden === false
+    );
+    const reminderReview = await evaluateLedger(emailPage, async () => ({
+      body: document.getElementById("emailBody")?.value || "",
+      subject: document.getElementById("emailSubject")?.value || "",
+    }));
+    assert(/reminder/i.test(reminderReview.subject), `Reminder subject must identify its context, got ${reminderReview.subject}.`);
+    assert(
+      reminderReview.body.includes("$850.00") &&
+        reminderReview.body.includes("Jan 15, 2099") &&
+        reminderReview.body.includes("Pay by ACH using account ending 1234."),
+      `Reminder body must include balance, due date, and payment instructions, got ${reminderReview.body}.`
+    );
+    await emailPage.click("#emailSend");
+    await waitForGmailCount(2);
+    await waitForEmailAuditCount(2);
+    const reminderMime = decodeBase64Url(gmailRequests[1]?.payload?.raw).toString("utf8");
+    const reminderAttachments = pdfAttachmentsFromMime(reminderMime);
+    assert(
+      reminderAttachments.length === 1 &&
+        reminderAttachments[0].bytes.subarray(0, 4).toString("ascii") === "%PDF",
+      "New invoice and reminder emails must attach invoice PDFs (reminder attachment missing or invalid)."
+    );
+    await closeEmailDialog();
+
+    await openInvoiceEmail("email-partial", "payment_received");
+    const partialReview = await evaluateLedger(emailPage, async () => ({
+      purpose: document.getElementById("emailPurpose")?.value,
+      body: document.getElementById("emailBody")?.value || "",
+      attachmentHidden: document.getElementById("emailAttachmentRow")?.hidden,
+    }));
+    assert(partialReview.purpose === "payment_received", `Expected partial payment context, got ${partialReview.purpose}.`);
+    assert(
+      partialReview.body.includes("$250.00") && partialReview.body.includes("$650.00"),
+      `Partial payment email must include the received amount and remaining balance, got ${partialReview.body}.`
+    );
+    assert(partialReview.attachmentHidden === true, "Partial payment review must not show an invoice attachment.");
+    await emailPage.click("#emailSend");
+    await waitForGmailCount(3);
+    await waitForEmailAuditCount(3);
+    const partialMime = decodeBase64Url(gmailRequests[2]?.payload?.raw).toString("utf8");
+    const partialMimeBody = textBodyFromMime(partialMime).replace(/\r\n/g, "\n");
+    assert(
+      pdfAttachmentsFromMime(partialMime).length === 0,
+      "Full and partial payment emails must remain text-only (partial payment attached a PDF)."
+    );
+    assert(
+      partialMimeBody.includes("$250.00") &&
+        partialMimeBody.includes("$650.00") &&
+        /Thank you,\s*\nLedger Manager\s*$/.test(partialMimeBody) &&
+        !partialMimeBody.includes("99 Standard Signature Lane"),
+      "Partial payment MIME must preserve the reviewed amount, balance, and simple sign-off."
+    );
+    await closeEmailDialog();
+
+    await openInvoiceEmail("email-paid", "payment_received");
+    const paidReview = await evaluateLedger(emailPage, async () => ({
+      body: document.getElementById("emailBody")?.value || "",
+      attachmentHidden: document.getElementById("emailAttachmentRow")?.hidden,
+    }));
+    assert(
+      paidReview.body.includes("$300.00") && /paid in full/i.test(paidReview.body),
+      `Full payment email must include the payment amount and paid-in-full result, got ${paidReview.body}.`
+    );
+    assert(paidReview.attachmentHidden === true, "Full payment review must not show an invoice attachment.");
+    await emailPage.click("#emailSend");
+    await waitForGmailCount(4);
+    await waitForEmailAuditCount(4);
+    const paidMime = decodeBase64Url(gmailRequests[3]?.payload?.raw).toString("utf8");
+    const paidMimeBody = textBodyFromMime(paidMime).replace(/\r\n/g, "\n");
+    assert(
+      pdfAttachmentsFromMime(paidMime).length === 0,
+      "Full and partial payment emails must remain text-only (full payment attached a PDF)."
+    );
+    assert(
+      paidMimeBody.includes("$300.00") &&
+        /paid in full/i.test(paidMimeBody) &&
+        /Thank you,\s*\nLedger Manager\s*$/.test(paidMimeBody) &&
+        !paidMimeBody.includes("99 Standard Signature Lane"),
+      "Full payment MIME must preserve the reviewed amount, paid status, and simple sign-off."
+    );
+    assert((await emailAuditCount()) === 4, "Each confirmed Gmail send must add one local email audit event.");
+    await closeEmailDialog();
+
+    await openInvoiceEmail("email-open", "new_invoice");
+    const requestsBeforeInvalid = gmailRequests.length;
+    await evaluateLedger(emailPage, async () => {
+      const recipient = document.getElementById("emailTo");
+      recipient.removeAttribute("readonly");
+      recipient.value = "";
+      recipient.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await emailPage.click("#emailSend");
+    await emailPage.waitForTimeout(100);
+    const missingRecipientMessage = await evaluateLedger(emailPage,
+      async () =>
+        `${document.getElementById("emailDialogStatus")?.textContent || ""} ${
+          document.getElementById("toast")?.textContent || ""
+        }`.trim()
+    );
+    assert(
+      gmailRequests.length === requestsBeforeInvalid && /required|missing|valid/i.test(missingRecipientMessage),
+      `Missing tenant email must be blocked before Gmail, got ${missingRecipientMessage}.`
+    );
+    await evaluateLedger(emailPage, async () => {
+      const recipient = document.getElementById("emailTo");
+      recipient.value = "not-an-email";
+      recipient.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await emailPage.click("#emailSend");
+    await emailPage.waitForTimeout(100);
+    const invalidRecipientMessage = await evaluateLedger(emailPage,
+      async () =>
+        `${document.getElementById("emailDialogStatus")?.textContent || ""} ${
+          document.getElementById("toast")?.textContent || ""
+        }`.trim()
+    );
+    assert(
+      gmailRequests.length === requestsBeforeInvalid && /valid|invalid/i.test(invalidRecipientMessage),
+      `Invalid tenant email must be blocked before Gmail, got ${invalidRecipientMessage}.`
+    );
+    await closeEmailDialog();
+
+    gmailResponse = {
+      status: 500,
+      body: JSON.stringify({ error: { code: 500, message: "Simulated uncertain Gmail failure" } }),
+    };
+    const auditBeforeFailure = await emailAuditCount();
+    await openInvoiceEmail("email-open", "new_invoice");
+    await emailPage.click("#emailSend");
+    await waitForGmailCount(5);
+    await emailPage.waitForFunction(
+      () =>
+        /Delivery could not be confirmed\. Check Gmail Sent before trying again/i.test(
+          document.getElementById("emailDialogStatus")?.textContent || ""
+        )
+    );
+    const failureStatus = await emailPage.locator("#emailDialogStatus").textContent();
+    const uncertainSendState = await evaluateLedger(emailPage, async () => ({
+      disabled: document.getElementById("emailSend")?.disabled,
+      label: document.getElementById("emailSend")?.textContent?.trim(),
+    }));
+    assert(
+      /Delivery could not be confirmed\. Check Gmail Sent before trying again/i.test(failureStatus || ""),
+      `Uncertain Gmail failures must tell the operator to check before retrying, got ${failureStatus}.`
+    );
+    assert(
+      uncertainSendState.disabled === true && uncertainSendState.label === "Check Sent",
+      `Uncertain delivery must block an immediate retry, got ${JSON.stringify(uncertainSendState)}.`
+    );
+    assert(
+      (await emailAuditCount()) === auditBeforeFailure,
+      "Failed Gmail sends must not add an email audit event."
+    );
+    assert(gmailRequests.length === 5, "A failed Gmail send must not retry automatically.");
+    await closeEmailDialog();
+
+    const cancelPage = await emailContext.newPage();
+    const cancelPageErrors = [];
+    cancelPage.on("pageerror", (error) => cancelPageErrors.push(error?.stack || error?.message || String(error)));
+    await openTestPage(cancelPage, `${baseUrl.replace(/\/$/, "")}/#settings`, { waitUntil: "networkidle" });
+    await evaluateLedger(cancelPage, async () => {
+      window.__rentLedgerEmailMock.mode = "cancel";
+    });
+    const requestsBeforeCancel = gmailRequests.length;
+    const auditsBeforeCancel = await emailAuditCount(cancelPage);
+    await cancelPage.click("#connectEmail");
+    await cancelPage.waitForFunction(
+      () => /cancel|failed|needed|connect/i.test(document.getElementById("emailStatus")?.textContent || "")
+    );
+    assert(gmailRequests.length === requestsBeforeCancel, "Cancelled Google authorization must not call Gmail.");
+    assert(
+      (await emailAuditCount(cancelPage)) === auditsBeforeCancel,
+      "Cancelled Google authorization must not record an email audit event."
+    );
+    assert(cancelPageErrors.length === 0, `Email OAuth cancellation page errors: ${cancelPageErrors.join(" | ")}.`);
+    await cancelPage.close();
+
+    gmailResponse = { status: 200, body: JSON.stringify({ id: "gmail-concurrent-payment" }) };
+    const paymentPage = await emailContext.newPage();
+    let finishSend;
+    holdGmailResponse = new Promise((resolve) => { finishSend = resolve; });
+    try {
+      await openTestPage(paymentPage, `${baseUrl.replace(/\/$/, "")}/#invoices`);
+      const auditCount = await emailAuditCount();
+      const expectedRequests = gmailRequests.length + 1;
+      await openInvoiceEmail("email-open", "new_invoice");
+      await emailPage.click("#emailSend");
+      assert(await waitForGmailCount(expectedRequests) === expectedRequests, "The Gmail request must be pending.");
+      await paymentPage.locator('#invoiceHistory [data-toggle-paid-invoice="email-partial"]').click();
+      await paymentPage.click("#paymentFull");
+      finishSend();
+      await waitForEmailAuditCount(auditCount + 1);
+      const savedPayment = await evaluateLedger(paymentPage, async () => {
+        const saved = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1"));
+        return saved.invoices.find((invoice) => invoice.id === "email-partial");
+      });
+      assert(
+        savedPayment.status === "paid" && savedPayment.payments.length === 2,
+        "Logging a confirmed send must preserve a payment recorded in another tab."
+      );
+      await openTestPage(paymentPage, `${baseUrl.replace(/\/$/, "")}/#settings`);
+      assert(
+        (await paymentPage.locator("#auditTrailList").textContent()).includes("Sent new invoice"),
+        "A confirmed send must appear in the local audit trail after reload."
+      );
+    } finally {
+      finishSend();
+      holdGmailResponse = null;
+      await paymentPage.close();
+    }
+    await closeEmailDialog();
+
+    gmailResponse = { status: 200, body: JSON.stringify({ id: "gmail-audit-storage-failure" }) };
+    await openInvoiceEmail("email-open", "new_invoice");
+    const expectedRequestsWithAuditFailure = gmailRequests.length + 1;
+    await evaluateLedger(emailPage, async () => {
+      const original = IDBObjectStore.prototype.put;
+      window.restoreTestLedgerStorage = () => { IDBObjectStore.prototype.put = original; };
+      IDBObjectStore.prototype.put = function (value, key) {
+        if (this.transaction.db.name !== "rent-ledger-encrypted") return original.call(this, value, key);
+        this.transaction.abort();
+      };
+    });
+    try {
+      await emailPage.click("#emailSend");
+      await emailPage.waitForFunction(() => document.getElementById("emailDialogStatus")?.textContent.includes("audit entry could not be saved"));
+      const sendButton = emailPage.locator("#emailSend");
+      assert(await sendButton.isDisabled() && await sendButton.textContent() === "Sent",
+        "The sent state must survive a local audit write failure.");
+      await evaluateLedger(emailPage, async () => window.__rentLedgerTest.sendInvoiceEmail());
+      assert(gmailRequests.length === expectedRequestsWithAuditFailure, "A failed audit write must not permit another send.");
+    } finally {
+      await evaluateLedger(emailPage, async () => window.restoreTestLedgerStorage());
+    }
+    await closeEmailDialog();
+
+    await evaluateLedger(emailPage, async () => {
+      delete window.__RENT_LEDGER_ENABLE_TEST_HOOKS__;
+      delete window.__RENT_LEDGER_EMAIL_TEST_ORIGIN__;
+    });
+    const requestsBeforeOriginGate = gmailRequests.length;
+    await openInvoiceEmail("email-open", "new_invoice");
+    const originGateState = await evaluateLedger(emailPage, async () => ({
+      sendDisabled: document.getElementById("emailSend")?.disabled,
+      status: document.getElementById("emailDialogStatus")?.textContent || "",
+    }));
+    assert(
+      originGateState.sendDisabled === true &&
+        originGateState.status.includes("Direct send is available only at https://rent-ledger-app.pages.dev"),
+      `Direct Gmail sending must fail closed away from production without the local test hook, got ${JSON.stringify(
+        originGateState
+      )}.`
+    );
+    assert(gmailRequests.length === requestsBeforeOriginGate, "The production-origin gate must block Gmail requests.");
+    await closeEmailDialog();
+
+    assert(emailPageErrors.length === 0, `Email smoke page errors: ${emailPageErrors.join(" | ")}.`);
+  } finally {
+    await emailContext.close();
+  }
+}
+
 async function runWorkflowDraftRoutingSmokeTests() {
   const workflowContext = await browser.newContext({
     viewport: { width: 390, height: 844 },
@@ -150,17 +890,17 @@ async function runWorkflowDraftRoutingSmokeTests() {
 
   const loadState = async (state, hash) => {
     if (!page.url().startsWith(baseUrl)) {
-      await page.goto(baseUrl, { waitUntil: "networkidle" });
+      await openTestPage(page, baseUrl, { waitUntil: "networkidle" });
     }
-    await page.evaluate(({ nextState, nextHash, version }) => {
-      localStorage.clear();
+    await evaluateLedger(page, async ({ nextState, nextHash, version }) => {
+      await window.testLedgerStorage.clear();
       sessionStorage.clear();
-      localStorage.setItem("rent-ledger:v1", JSON.stringify(nextState));
+      await window.testLedgerStorage.setItem("rent-ledger:v1", JSON.stringify(nextState));
       sessionStorage.setItem(`rent-ledger:splash-seen:${version}`, "true");
       sessionStorage.setItem(`rent-ledger:refreshed:${version}`, "1");
       history.replaceState(null, "", nextHash);
     }, { nextState: state, nextHash: hash, version: appVersion });
-    await page.reload({ waitUntil: "networkidle" });
+    await reloadTestPage(page, { waitUntil: "networkidle" });
     await page.waitForFunction((expectedHash) => window.location.hash === expectedHash, hash);
   };
 
@@ -199,7 +939,7 @@ async function runWorkflowDraftRoutingSmokeTests() {
     await loadState(makeSmokeState({ invoices: [combinedInvoice] }), "#invoices");
     await page.click(`#invoiceHistory [data-load-invoice="${combinedId}"]`);
     await page.waitForFunction(() => document.getElementById("invoiceType")?.value === "combined");
-    const combinedDraftState = await page.evaluate(() => {
+    const combinedDraftState = await evaluateLedger(page, async () => {
       const utility = document.getElementById("utilityCalculator");
       return {
         invoiceType: document.getElementById("invoiceType")?.value,
@@ -224,13 +964,13 @@ async function runWorkflowDraftRoutingSmokeTests() {
     );
     await page.click("#saveInvoice");
     await page.waitForFunction((invoiceId) => {
-      const invoice = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}").invoices?.find(
+      const invoice = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}").invoices?.find(
         (item) => item.id === invoiceId
       );
       return invoice?.updatedAt && invoice.updatedAt !== "2026-07-01T12:00:00.000Z";
     }, combinedId);
-    const savedCombinedState = await page.evaluate((invoiceId) => {
-      const invoices = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}").invoices || [];
+    const savedCombinedState = await evaluateLedger(page, async (invoiceId) => {
+      const invoices = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}").invoices || [];
       const invoice = invoices.find((item) => item.id === invoiceId);
       return {
         invoiceCount: invoices.length,
@@ -247,7 +987,7 @@ async function runWorkflowDraftRoutingSmokeTests() {
 
     await loadState(makeSmokeState(), "#utility");
     await page.waitForFunction(() => document.getElementById("invoiceType")?.value === "utility");
-    const directUtilityState = await page.evaluate(() => {
+    const directUtilityState = await evaluateLedger(page, async () => {
       const utility = document.getElementById("utilityCalculator");
       return {
         invoiceType: document.getElementById("invoiceType")?.value,
@@ -269,7 +1009,7 @@ async function runWorkflowDraftRoutingSmokeTests() {
 
     await loadState(makeSmokeState(), "#security");
     await page.waitForFunction(() => document.getElementById("invoiceType")?.value === "security");
-    const directSecurityState = await page.evaluate(() => {
+    const directSecurityState = await evaluateLedger(page, async () => {
       const utility = document.getElementById("utilityCalculator");
       return {
         invoiceType: document.getElementById("invoiceType")?.value,
@@ -302,14 +1042,14 @@ async function runWorkflowDraftRoutingSmokeTests() {
     await loadState(makeSmokeState({ invoices: [originalUtility] }), "#invoices");
     await page.click(`#invoiceHistory [data-load-invoice="${utilityId}"]`);
     await page.waitForFunction(() => document.getElementById("invoiceType")?.value === "utility");
-    await page.evaluate(() => {
+    await evaluateLedger(page, async () => {
       window.location.hash = "#rent";
     });
     await page.waitForFunction(
       () => window.location.hash === "#rent" && document.getElementById("invoiceType")?.value === "rent"
     );
-    const crossWorkflowDraftState = await page.evaluate((invoiceId) => {
-      const invoices = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}").invoices || [];
+    const crossWorkflowDraftState = await evaluateLedger(page, async (invoiceId) => {
+      const invoices = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}").invoices || [];
       const original = invoices.find((invoice) => invoice.id === invoiceId);
       return {
         invoiceCount: invoices.length,
@@ -329,11 +1069,11 @@ async function runWorkflowDraftRoutingSmokeTests() {
     );
     await page.click("#saveInvoice");
     await page.waitForFunction(() => {
-      const invoices = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}").invoices || [];
+      const invoices = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}").invoices || [];
       return invoices.length === 2;
     });
-    const crossWorkflowSavedState = await page.evaluate((invoiceId) => {
-      const invoices = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}").invoices || [];
+    const crossWorkflowSavedState = await evaluateLedger(page, async (invoiceId) => {
+      const invoices = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}").invoices || [];
       const original = invoices.find((invoice) => invoice.id === invoiceId);
       const created = invoices.find((invoice) => invoice.id !== invoiceId);
       return {
@@ -357,7 +1097,10 @@ async function runWorkflowDraftRoutingSmokeTests() {
 }
 
 try {
+  await runEncryptionRegressions({ browser, baseUrl, appVersion });
+  await runEmailSmokeTests();
   await runWorkflowDraftRoutingSmokeTests();
+  await runLedgerRegressions({ browser, baseUrl, appVersion, fixture: makeSmokeState() });
   const page = await context.newPage();
   const pageErrors = [];
   page.on("pageerror", (error) => {
@@ -378,9 +1121,10 @@ try {
     sessionStorage.setItem(`rent-ledger:refreshed:${version}`, "1");
   }, appVersion);
   await page.route("**/sw.js", (route) => route.abort());
-  await page.goto(baseUrl, { waitUntil: "networkidle" });
+  await page.route("https://accounts.google.com/gsi/client", (route) => route.abort());
+  await openTestPage(page, baseUrl, { waitUntil: "networkidle" });
 
-  await page.evaluate(async () => {
+  await evaluateLedger(page, async () => {
     if ("serviceWorker" in navigator) {
       const registrations = await navigator.serviceWorker.getRegistrations();
       await Promise.all(registrations.map((registration) => registration.unregister()));
@@ -391,7 +1135,7 @@ try {
     }
   });
 
-  const seedInitialFixture = (version) => {
+  const seedInitialFixture = async (version) => {
     const state = {
       landlord: {
         name: "Test Landlord",
@@ -432,15 +1176,15 @@ try {
       ],
       invoices: [],
     };
-    localStorage.clear();
+    await window.testLedgerStorage.clear();
     sessionStorage.setItem(`rent-ledger:splash-seen:${version}`, "true");
     sessionStorage.setItem(`rent-ledger:refreshed:${version}`, "1");
-    localStorage.setItem("rent-ledger:v1", JSON.stringify(state));
+    await window.testLedgerStorage.setItem("rent-ledger:v1", JSON.stringify(state));
   };
   let fixtureSeedError = null;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      await page.evaluate(seedInitialFixture, appVersion);
+      await evaluateLedger(page, seedInitialFixture, appVersion);
       fixtureSeedError = null;
       break;
     } catch (error) {
@@ -452,12 +1196,12 @@ try {
   }
   if (fixtureSeedError) throw fixtureSeedError;
 
-  await page.reload({ waitUntil: "networkidle" });
+  await reloadTestPage(page, { waitUntil: "networkidle" });
 
-  const driveImportGuard = await page.evaluate(async () => {
+  const driveImportGuard = await evaluateLedger(page, async () => {
     const settingsKey = "rent-ledger:settings:v1";
     const stateKey = "rent-ledger:v1";
-    const currentState = JSON.parse(localStorage.getItem(stateKey) || "{}");
+    const currentState = JSON.parse(window.testLedgerStorage.getItem(stateKey) || "{}");
     let failedImportRejected = false;
     try {
       await window.__rentLedgerTest.importDriveStateFile(
@@ -478,7 +1222,7 @@ try {
       async () => importedState
     );
     const settingsAfterSuccess = JSON.parse(localStorage.getItem(settingsKey) || "{}");
-    const stateAfterSuccess = JSON.parse(localStorage.getItem(stateKey) || "{}");
+    const stateAfterSuccess = JSON.parse(window.testLedgerStorage.getItem(stateKey) || "{}");
     return {
       failedImportRejected,
       failedFileId: settingsAfterFailure.driveStateFileId || "",
@@ -505,10 +1249,10 @@ try {
     "Successful Drive download should persist the imported ledger state before trusting metadata."
   );
 
-  await page.evaluate(seedInitialFixture, appVersion);
-  await page.reload({ waitUntil: "networkidle" });
+  await evaluateLedger(page, seedInitialFixture, appVersion);
+  await reloadTestPage(page, { waitUntil: "networkidle" });
 
-  const driveLockOrder = await page.evaluate(async () => {
+  const driveLockOrder = await evaluateLedger(page, async () => {
     const order = [];
     let signalStarted;
     let releaseFirst;
@@ -538,7 +1282,7 @@ try {
     driveLockOrder.join("|") === "first-start|release|first-end|second",
     `Drive operation lock should serialize replacement and artifact work across tabs, got ${driveLockOrder.join("|")}.`
   );
-  const unsupportedDriveLock = await page.evaluate(async () => {
+  const unsupportedDriveLock = await evaluateLedger(page, async () => {
     const originalDescriptor = Object.getOwnPropertyDescriptor(navigator, "locks");
     let callbackRan = false;
     Object.defineProperty(navigator, "locks", { configurable: true, value: undefined });
@@ -564,8 +1308,8 @@ try {
     unsupportedDriveLock.toast.includes("Web Locks"),
     `Unsupported browsers must receive a clear Drive safety message, got ${unsupportedDriveLock.toast}.`
   );
-  const artifactFingerprintChanges = await page.evaluate(() => {
-    const tenantId = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}").tenants?.[0]?.id || "";
+  const artifactFingerprintChanges = await evaluateLedger(page, async () => {
+    const tenantId = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}").tenants?.[0]?.id || "";
     const invoice = {
       id: "fingerprint-test",
       tenantId,
@@ -585,7 +1329,7 @@ try {
   });
   assert(artifactFingerprintChanges, "Invoice artifact fingerprint should change when PDF source data changes.");
 
-  const overviewState = await page.evaluate(() => ({
+  const overviewState = await evaluateLedger(page, async () => ({
     hash: window.location.hash,
     overviewActive: document.getElementById("view-overview")?.classList.contains("is-active"),
     workflowButtons: [...document.querySelectorAll(".workflow-button span")].map((button) => button.textContent.trim()),
@@ -620,12 +1364,12 @@ try {
   assert(overviewState.overdueText.includes("No overdue open balances"), "Overdue list should start clear.");
   assert(overviewState.communicationText.includes("No open invoice messages"), "Communication queue should start empty.");
   assert(
-    Math.abs(overviewState.settingsWidth + 2 - overviewState.navWidth) <= 1,
-    `Expected Settings to fill the bottom nav row, got ${overviewState.settingsWidth} of ${overviewState.navWidth}.`
+    Math.abs(overviewState.settingsWidth * 2 + 2 - overviewState.navWidth) <= 2,
+    `Expected Settings to span two columns on mobile, got ${overviewState.settingsWidth} of ${overviewState.navWidth}.`
   );
 
   await page.click('#billingHealthList [data-open-view="tenants"]');
-  const healthTenantActionState = await page.evaluate(() => ({
+  const healthTenantActionState = await evaluateLedger(page, async () => ({
     hash: window.location.hash,
     tenantsActive: document.getElementById("view-tenants")?.classList.contains("is-active"),
   }));
@@ -636,7 +1380,7 @@ try {
   await page.click('[data-view="overview"]');
   await page.waitForFunction(() => document.getElementById("view-overview")?.classList.contains("is-active"));
 
-  const longPdfState = await page.evaluate(async ({ rentPeriod }) => {
+  const longPdfState = await evaluateLedger(page, async ({ rentPeriod }) => {
     const lineItems = Array.from({ length: 46 }, (_, index) => ({
       type: index % 2 ? "Fee" : "Rent",
       description: `Long invoice line ${index + 1} with enough descriptive text to exercise wrapping and page breaks.`,
@@ -674,7 +1418,7 @@ try {
 
   await page.click('[data-view="rent"]');
 
-  const rentState = await page.evaluate(() => {
+  const rentState = await evaluateLedger(page, async () => {
     const utility = document.getElementById("utilityCalculator");
     const preview = document.querySelector(".preview-panel");
     return {
@@ -734,7 +1478,7 @@ try {
   assert(rentState.scrollWidth <= rentState.width + 1, `Mobile overflow: ${rentState.scrollWidth} > ${rentState.width}.`);
 
   await page.click("#togglePreview");
-  const previewVisible = await page.evaluate(() => ({
+  const previewVisible = await evaluateLedger(page, async () => ({
     display: getComputedStyle(document.querySelector(".preview-panel")).display,
     label: document.getElementById("togglePreview")?.textContent?.trim(),
   }));
@@ -750,7 +1494,7 @@ try {
   assert(emptyText.includes("Apply the rent charge"), `Unexpected empty rent message: ${emptyText}.`);
 
   await page.click("#applyRentCharge");
-  const appliedRent = await page.evaluate(() => ({
+  const appliedRent = await evaluateLedger(page, async () => ({
     lineTypes: [...document.querySelectorAll("[data-line-type]")].map((input) => input.value),
     lineAmounts: [...document.querySelectorAll("[data-line-amount]")].map((input) => input.value),
     total: document.getElementById("totalDue")?.textContent?.trim(),
@@ -770,7 +1514,7 @@ try {
     }
     await dialog.accept();
   });
-  await page.evaluate(() => {
+  await evaluateLedger(page, async () => {
     window.google = {
       accounts: {
         oauth2: {
@@ -788,12 +1532,12 @@ try {
   });
   await page.click("#createAllRentInvoices");
   await page.waitForFunction(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return state.invoices?.filter((invoice) => invoice.invoiceType === "rent").length === 2;
   });
   await page.waitForFunction(() => document.getElementById("saveState")?.textContent?.trim() === "Saved locally");
-  const rentBatchState = await page.evaluate(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  const rentBatchState = await evaluateLedger(page, async () => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     const rentInvoices = (state.invoices || []).filter((invoice) => invoice.invoiceType === "rent");
     return {
       hash: window.location.hash,
@@ -811,20 +1555,20 @@ try {
   );
   assert(rentBatchState.saveState === "Saved locally", `Expected saved-local state after mocked Drive failure, got ${rentBatchState.saveState}.`);
 
-  const driveSavedInvoiceId = await page.evaluate(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  const driveSavedInvoiceId = await evaluateLedger(page, async () => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     const invoice = (state.invoices || []).find((item) => item.invoiceType === "rent" && item.tenantId === "andrew");
     invoice.drivePdfFileId = "drive-pdf-123";
     invoice.drivePdfFileName = `${invoice.invoiceNumber}-Andrew-Buckwalter.pdf`;
     invoice.driveSavedAt = "2026-07-01T13:00:00.000Z";
     invoice.driveModifiedTime = "2026-07-01T13:00:00.000Z";
-    localStorage.setItem("rent-ledger:v1", JSON.stringify(state));
+    await window.testLedgerStorage.setItem("rent-ledger:v1", JSON.stringify(state));
     return invoice.id;
   });
-  await page.reload({ waitUntil: "networkidle" });
+  await reloadTestPage(page, { waitUntil: "networkidle" });
   await page.click('[data-view="invoices"]');
   await page.click(`#invoiceHistory [data-load-invoice="${driveSavedInvoiceId}"]`);
-  const driveSavedLabelState = await page.evaluate(() => ({
+  const driveSavedLabelState = await evaluateLedger(page, async () => ({
     saveState: document.getElementById("saveState")?.textContent?.trim(),
     invoiceStatus: document.getElementById("invoiceStatus")?.textContent?.trim(),
     invoiceType: document.getElementById("invoiceType")?.value,
@@ -835,7 +1579,7 @@ try {
   );
   assert(driveSavedLabelState.invoiceType === "rent", `Expected reopened Drive-saved rent invoice, got ${driveSavedLabelState.invoiceType}.`);
 
-  await page.evaluate(() => {
+  await evaluateLedger(page, async () => {
     window.google = {
       accounts: {
         oauth2: {
@@ -858,14 +1602,14 @@ try {
   });
   await page.waitForFunction(
     (invoiceId) => {
-      const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+      const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
       const invoice = (state.invoices || []).find((item) => item.id === invoiceId);
       return invoice?.notes === "Edited after Drive save" && document.getElementById("saveState")?.textContent?.trim() === "Saved locally";
     },
     driveSavedInvoiceId
   );
-  const editedDriveState = await page.evaluate((invoiceId) => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  const editedDriveState = await evaluateLedger(page, async (invoiceId) => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     const invoice = (state.invoices || []).find((item) => item.id === invoiceId);
     return {
       drivePdfFileId: invoice?.drivePdfFileId || "",
@@ -886,7 +1630,7 @@ try {
     () => window.location.hash === "#utility" && document.getElementById("invoiceType")?.value === "utility"
   );
   await page.waitForTimeout(100);
-  const utilityState = await page.evaluate(() => {
+  const utilityState = await evaluateLedger(page, async () => {
     const utility = document.getElementById("utilityCalculator");
     return {
       invoiceType: document.getElementById("invoiceType")?.value,
@@ -920,7 +1664,7 @@ try {
   assert(utilityState.batchButton === "Create all utilities", `Expected utility batch button, got ${utilityState.batchButton}.`);
   assert(utilityState.batchSummary.includes("2 utility-billable tenants"), `Unexpected batch summary: ${utilityState.batchSummary}.`);
 
-  await page.evaluate(() => {
+  await evaluateLedger(page, async () => {
     const input = document.getElementById("cycleUtilityElectric");
     input.value = "12.50";
     input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -929,7 +1673,7 @@ try {
   const cycleDecimalInput = await page.locator("#cycleUtilityElectric").inputValue();
   assert(cycleDecimalInput === "12.50", `Cycle utility input should not be normalized while typing, got ${cycleDecimalInput}.`);
 
-  await page.evaluate(() => {
+  await evaluateLedger(page, async () => {
     const values = {
       cycleUtilityTotalUnits: "3",
       cycleUtilityElectric: "120",
@@ -950,7 +1694,7 @@ try {
       document.getElementById("cycleUtilityGas")?.value === "30"
   );
   await page.selectOption("#tenantSelect", "brenda");
-  const utilityTenantSwitch = await page.evaluate(() => ({
+  const utilityTenantSwitch = await evaluateLedger(page, async () => ({
     tenantId: document.getElementById("tenantSelect")?.value,
     tenantUnits: document.getElementById("utilityTenantUnits")?.value,
     totalUnits: document.getElementById("utilityTotalUnits")?.value,
@@ -978,16 +1722,16 @@ try {
 
   await page.click("#createAllUtilityInvoices");
   await page.waitForFunction(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return state.invoices?.filter((invoice) => invoice.invoiceType === "utility").length === 2;
   });
   await page.waitForFunction(
     () => document.getElementById("driveStatus")?.textContent?.trim() === "Google Drive confirmation was cancelled or expired."
   );
-  const batchState = await page.evaluate(() => ({
+  const batchState = await evaluateLedger(page, async () => ({
     hash: window.location.hash,
     rows: [...document.querySelectorAll("#utilityAllocationList .cycle-row")].map((row) => row.textContent.trim()),
-    invoiceNumbers: (JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}").invoices || [])
+    invoiceNumbers: (JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}").invoices || [])
       .filter((invoice) => invoice.invoiceType === "utility")
       .map((invoice) => invoice.invoiceNumber),
     driveStatus: document.getElementById("driveStatus")?.textContent?.trim(),
@@ -1010,7 +1754,7 @@ try {
 
   await page.click("#utilityAllocationList [data-toggle-paid-invoice]");
   await page.waitForFunction(() => document.getElementById("paymentDialog")?.hidden === false);
-  const paymentDialogState = await page.evaluate(() => ({
+  const paymentDialogState = await evaluateLedger(page, async () => ({
     copy: document.getElementById("paymentDialogCopy")?.textContent?.trim(),
     buttons: [...document.querySelectorAll("#paymentDialog .button-row button")].map((button) =>
       button.textContent.trim()
@@ -1024,7 +1768,7 @@ try {
   );
   assert(paymentDialogState.partialHidden === true, "Partial payment amount should be hidden before Partial is selected.");
   await page.click("#paymentFull");
-  const paidState = await page.evaluate(() => ({
+  const paidState = await evaluateLedger(page, async () => ({
     firstCardText: document.querySelector("#utilityAllocationList .cycle-row")?.textContent.trim(),
     firstToggle: document.querySelector("#utilityAllocationList [data-toggle-paid-invoice]")?.textContent.trim(),
   }));
@@ -1035,7 +1779,7 @@ try {
   await page.waitForFunction(
     () => window.location.hash === "#security" && document.getElementById("invoiceType")?.value === "security"
   );
-  const securityState = await page.evaluate(() => {
+  const securityState = await evaluateLedger(page, async () => {
     const utility = document.getElementById("utilityCalculator");
     return {
       invoiceType: document.getElementById("invoiceType")?.value,
@@ -1074,13 +1818,13 @@ try {
 
   await page.click("#createAllSecurityDepositInvoices");
   await page.waitForFunction(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return state.invoices?.filter((invoice) => invoice.invoiceType === "security").length === 2;
   });
-  const securityBatchState = await page.evaluate(() => ({
+  const securityBatchState = await evaluateLedger(page, async () => ({
     hash: window.location.hash,
     rows: [...document.querySelectorAll("#securityDepositBatchList .cycle-row")].map((row) => row.textContent.trim()),
-    invoiceNumbers: (JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}").invoices || [])
+    invoiceNumbers: (JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}").invoices || [])
       .filter((invoice) => invoice.invoiceType === "security")
       .map((invoice) => invoice.invoiceNumber),
     buttons: [...document.querySelectorAll("#securityDepositBatchList [data-toggle-paid-invoice]")].map((button) =>
@@ -1102,11 +1846,11 @@ try {
   await page.fill("#credits", "200");
   await page.click("#saveInvoice");
   await page.waitForFunction(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     const invoice = (state.invoices || []).find((item) => item.invoiceType === "security" && item.tenantId === "andrew");
     return invoice?.credits === 200;
   });
-  const creditedSecurityState = await page.evaluate(() => ({
+  const creditedSecurityState = await evaluateLedger(page, async () => ({
     firstCardText: document.querySelector("#securityDepositBatchList .cycle-row")?.textContent.trim(),
     firstCardAmount: document.querySelector("#securityDepositBatchList .cycle-row > strong")?.textContent.trim(),
   }));
@@ -1121,7 +1865,7 @@ try {
 
   await page.click("#securityDepositBatchList [data-toggle-paid-invoice]");
   await page.waitForFunction(() => document.getElementById("paymentDialog")?.hidden === false);
-  const creditedPaymentDialog = await page.evaluate(() => document.getElementById("paymentDialogCopy")?.textContent?.trim());
+  const creditedPaymentDialog = await evaluateLedger(page, async () => document.getElementById("paymentDialogCopy")?.textContent?.trim());
   assert(
     creditedPaymentDialog.includes("Charges total $350.00.") &&
       creditedPaymentDialog.includes("credits $200.00 already applied.") &&
@@ -1138,8 +1882,8 @@ try {
   );
   await page.fill("#partialPaymentAmount", "100");
   await page.click("#paymentPartialSave");
-  const partialState = await page.evaluate(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  const partialState = await evaluateLedger(page, async () => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     const invoice = (state.invoices || []).find((item) => item.invoiceType === "security" && item.tenantId === "andrew");
     return {
       firstCardText: document.querySelector("#securityDepositBatchList .cycle-row")?.textContent.trim(),
@@ -1164,7 +1908,7 @@ try {
   await page.click("#securityDepositBatchList [data-toggle-paid-invoice]");
   await page.waitForFunction(() => document.getElementById("paymentDialog")?.hidden === false);
   await page.click("#paymentFull");
-  const fullAfterPartialState = await page.evaluate(() => ({
+  const fullAfterPartialState = await evaluateLedger(page, async () => ({
     firstCardText: document.querySelector("#securityDepositBatchList .cycle-row")?.textContent.trim(),
     firstToggle: document.querySelector("#securityDepositBatchList [data-toggle-paid-invoice]")?.textContent.trim(),
   }));
@@ -1267,11 +2011,11 @@ try {
       }),
     ],
   });
-  await page.evaluate((state) => {
-    localStorage.setItem("rent-ledger:v1", JSON.stringify(state));
+  await evaluateLedger(page, async (state) => {
+    await window.testLedgerStorage.setItem("rent-ledger:v1", JSON.stringify(state));
     window.location.hash = "#overview";
   }, historicalDepositFixture);
-  await page.reload({ waitUntil: "networkidle" });
+  await reloadTestPage(page, { waitUntil: "networkidle" });
   try {
     await page.waitForFunction(
       ({ cycleCount, completeCopy }) =>
@@ -1289,7 +2033,7 @@ try {
     );
   }
 
-  const historicalDepositOverview = await page.evaluate(() => ({
+  const historicalDepositOverview = await evaluateLedger(page, async () => ({
     depositCount: document.getElementById("securityDepositWorkflowCount")?.textContent?.trim(),
     missingText: document.getElementById("cycleMissingSecurityDeposits")?.textContent || "",
     actionText: document.getElementById("billingActionList")?.textContent || "",
@@ -1317,7 +2061,7 @@ try {
   );
 
   await page.click('[data-view="security"]');
-  const historicalDepositWorkflow = await page.evaluate(() => ({
+  const historicalDepositWorkflow = await evaluateLedger(page, async () => ({
     copy: document.getElementById("securityDepositBatchCopy")?.textContent?.trim(),
     rows: [...document.querySelectorAll("#securityDepositBatchList .cycle-row")].map((row) => row.textContent.trim()),
     batchDisabled: document.getElementById("createAllSecurityDepositInvoices")?.disabled,
@@ -1339,8 +2083,8 @@ try {
 
   await page.click("#saveInvoice");
   await page.waitForFunction(() => document.getElementById("toast")?.textContent?.includes("already exists for this tenant"));
-  const duplicateDepositState = await page.evaluate(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  const duplicateDepositState = await evaluateLedger(page, async () => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return {
       count: (state.invoices || []).filter((invoice) => invoice.invoiceType === "security").length,
       selectedNumber: document.getElementById("invoiceNumber")?.value,
@@ -1357,12 +2101,12 @@ try {
   await page.fill("#invoiceNotes", "Edited legacy duplicate without creating another invoice");
   await page.click("#saveInvoice");
   await page.waitForFunction(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     const legacyInvoice = (state.invoices || []).find((invoice) => invoice.id === "legacy-duplicate-deposit");
     return legacyInvoice?.notes === "Edited legacy duplicate without creating another invoice";
   });
-  const legacyDuplicateEditState = await page.evaluate(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  const legacyDuplicateEditState = await evaluateLedger(page, async () => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return {
       depositCount: (state.invoices || []).filter((invoice) => invoice.invoiceType === "security").length,
       selectedNumber: document.getElementById("invoiceNumber")?.value,
@@ -1373,8 +2117,8 @@ try {
     `Editing a legacy duplicate should preserve all three records and the selected invoice, got ${legacyDuplicateEditState.depositCount}/${legacyDuplicateEditState.selectedNumber}.`
   );
 
-  const depositRetargetBefore = await page.evaluate(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  const depositRetargetBefore = await evaluateLedger(page, async () => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     const targetInvoice = (state.invoices || []).find(
       (invoice) => invoice.invoiceType === "security" && invoice.tenantId === "brenda"
     );
@@ -1392,8 +2136,8 @@ try {
       document.getElementById("invoiceNumber")?.value === targetInvoiceNumber,
     depositRetargetBefore.targetInvoiceNumber
   );
-  const depositRetargetAfter = await page.evaluate(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  const depositRetargetAfter = await evaluateLedger(page, async () => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return {
       count: (state.invoices || []).filter((invoice) => invoice.invoiceType === "security").length,
       sourceTenantId: (state.invoices || []).find((invoice) => invoice.id === "legacy-duplicate-deposit")?.tenantId,
@@ -1416,8 +2160,8 @@ try {
   );
 
   await page.click('[data-view="invoices"]');
-  const paidDepositId = await page.evaluate(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  const paidDepositId = await evaluateLedger(page, async () => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return (state.invoices || []).find((invoice) => invoice.invoiceType === "security" && invoice.status === "paid")?.id;
   });
   const dialogsBeforeDepositDelete = dialogMessages.length;
@@ -1435,13 +2179,13 @@ try {
   nextDialogAction = "accept";
   await page.click("#clearPaid");
   await page.waitForFunction(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return !(state.invoices || []).some(
       (invoice) => invoice.status === "paid" && invoice.invoiceType !== "security"
     );
   });
-  const paidCleanupState = await page.evaluate((depositId) => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  const paidCleanupState = await evaluateLedger(page, async (depositId) => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return {
       depositRetained: (state.invoices || []).some((invoice) => invoice.id === depositId),
       depositCount: (state.invoices || []).filter((invoice) => invoice.invoiceType === "security").length,
@@ -1465,13 +2209,13 @@ try {
     `Paid cleanup toast should confirm retention, got: ${paidCleanupState.toast}.`
   );
 
-  const invoiceCountBeforeDepositOnlyCleanup = await page.evaluate(() => {
-    return (JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}").invoices || []).length;
+  const invoiceCountBeforeDepositOnlyCleanup = await evaluateLedger(page, async () => {
+    return (JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}").invoices || []).length;
   });
   const dialogsBeforeDepositOnlyCleanup = dialogMessages.length;
   await page.click("#clearPaid");
-  const depositOnlyCleanupState = await page.evaluate(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  const depositOnlyCleanupState = await evaluateLedger(page, async () => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return {
       invoiceCount: (state.invoices || []).length,
       toast: document.getElementById("toast")?.textContent?.trim(),
@@ -1487,9 +2231,9 @@ try {
     `Unexpected deposit-only cleanup message: ${depositOnlyCleanupState.toast}.`
   );
 
-  await page.evaluate(
-    ({ rentPeriod, utilityPeriod }) => {
-      const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  await evaluateLedger(page,
+    async ({ rentPeriod, utilityPeriod }) => {
+      const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
       const tenantIds = (state.tenants || []).map((tenant) => tenant.id);
       const tenantFor = (index) => tenantIds[index % tenantIds.length] || "andrew";
       const invoices = [];
@@ -1531,16 +2275,16 @@ try {
         updatedAt: "2026-05-01T12:00:00.000Z",
       });
       state.invoices = invoices;
-      localStorage.setItem("rent-ledger:v1", JSON.stringify(state));
+      await window.testLedgerStorage.setItem("rent-ledger:v1", JSON.stringify(state));
     },
     { rentPeriod: expectedRentPeriod, utilityPeriod: expectedUtilityPeriod }
   );
-  await page.evaluate(() => {
+  await evaluateLedger(page, async () => {
     window.location.hash = "#overview";
   });
-  await page.reload({ waitUntil: "networkidle" });
+  await reloadTestPage(page, { waitUntil: "networkidle" });
   await page.waitForFunction(() => document.querySelectorAll("#overviewInvoiceList .invoice-card").length === 12);
-  const fullOverviewState = await page.evaluate(() => ({
+  const fullOverviewState = await evaluateLedger(page, async () => ({
     savedCount: document.getElementById("invoiceWorkflowCount")?.textContent?.trim(),
     invoiceCards: document.querySelectorAll("#overviewInvoiceList .invoice-card").length,
     overviewText: document.getElementById("overviewInvoiceList")?.textContent || "",
@@ -1559,7 +2303,7 @@ try {
   );
 
   await page.click('[data-view="settings"]');
-  const settingsState = await page.evaluate(() => ({
+  const settingsState = await evaluateLedger(page, async () => ({
     buttons: [...document.querySelectorAll(".drive-tools .button-row button")].map((button) => button.textContent.trim()),
     reportButtons: [...document.querySelectorAll(".report-tools .button-row button")].map((button) => button.textContent.trim()),
     lockButtons: [...document.querySelectorAll(".lock-tools .button-row button")].map((button) => button.textContent.trim()),
@@ -1597,14 +2341,14 @@ try {
 
   await page.click("#lockCurrentCycle");
   await page.waitForFunction(() => {
-    const closedPeriods = JSON.parse(localStorage.getItem("rent-ledger:closed-periods:v1") || "[]");
+    const closedPeriods = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:closed-periods:v1") || "[]");
     return closedPeriods.length >= 2;
   });
-  const lockedState = await page.evaluate(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  const lockedState = await evaluateLedger(page, async () => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return {
       closedPeriods: state.closedPeriods || [],
-      canonicalClosedPeriods: JSON.parse(localStorage.getItem("rent-ledger:closed-periods:v1") || "[]"),
+      canonicalClosedPeriods: JSON.parse(window.testLedgerStorage.getItem("rent-ledger:closed-periods:v1") || "[]"),
       auditMessages: (state.auditEvents || []).map((event) => event.message),
       lockDisabled: document.getElementById("lockCurrentCycle")?.disabled,
       unlockDisabled: document.getElementById("unlockCurrentCycle")?.disabled,
@@ -1636,9 +2380,9 @@ try {
     `Closed period list should render locked periods, got: ${lockedState.closedPeriodText}.`
   );
 
-  await page.reload({ waitUntil: "networkidle" });
-  const reloadedLockState = await page.evaluate(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  await reloadTestPage(page, { waitUntil: "networkidle" });
+  const reloadedLockState = await evaluateLedger(page, async () => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return {
       closedPeriods: state.closedPeriods || [],
       lockDisabled: document.getElementById("lockCurrentCycle")?.disabled,
@@ -1651,21 +2395,21 @@ try {
     "Reloaded current-cycle lock controls should retain their locked state."
   );
 
-  await page.evaluate((closedPeriods) => {
-    localStorage.setItem("rent-ledger:closed-periods:v1", JSON.stringify(closedPeriods));
+  await evaluateLedger(page, async (closedPeriods) => {
+    await window.testLedgerStorage.setItem("rent-ledger:closed-periods:v1", JSON.stringify(closedPeriods));
   }, [
     { label: expectedRentPeriod, lockedAt: "2026-07-18T12:00:00.000Z" },
     { label: expectedUtilityPeriod, lockedAt: "2026-07-18T12:00:00.000Z" },
     { label: historicalPeriod, lockedAt: "2000-02-01T00:00:00.000Z" },
   ]);
-  await page.reload({ waitUntil: "networkidle" });
+  await reloadTestPage(page, { waitUntil: "networkidle" });
 
   const dialogsBeforeUnlockCancel = dialogMessages.length;
   nextDialogAction = "dismiss";
   await page.click("#unlockCurrentCycle");
   await page.waitForTimeout(100);
-  const cancelledCurrentUnlock = await page.evaluate(() =>
-    JSON.parse(localStorage.getItem("rent-ledger:closed-periods:v1") || "[]")
+  const cancelledCurrentUnlock = await evaluateLedger(page, async () =>
+    JSON.parse(window.testLedgerStorage.getItem("rent-ledger:closed-periods:v1") || "[]")
   );
   assert(cancelledCurrentUnlock.length >= 3, "Cancelling current-cycle unlock should retain every lock.");
   assert(
@@ -1677,11 +2421,11 @@ try {
 
   await page.click("#unlockCurrentCycle");
   await page.waitForFunction((period) => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return (state.closedPeriods || []).length === 1 && state.closedPeriods[0]?.label === period;
   }, historicalPeriod);
-  const currentUnlockState = await page.evaluate(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  const currentUnlockState = await evaluateLedger(page, async () => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return {
       lockDisabled: document.getElementById("lockCurrentCycle")?.disabled,
       unlockDisabled: document.getElementById("unlockCurrentCycle")?.disabled,
@@ -1710,15 +2454,15 @@ try {
   nextDialogAction = "dismiss";
   await page.click(historicalUnlockSelector);
   await page.waitForTimeout(100);
-  const cancelledHistoricalUnlock = await page.evaluate(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  const cancelledHistoricalUnlock = await evaluateLedger(page, async () => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return state.closedPeriods || [];
   });
   assert(cancelledHistoricalUnlock.length === 1, "Cancelling a historical unlock should keep that period locked.");
 
   await page.click(historicalUnlockSelector);
   await page.waitForFunction(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return (state.closedPeriods || []).length === 0;
   });
   assert(
@@ -1733,7 +2477,7 @@ try {
     sessionStorage.setItem(`rent-ledger:refreshed:${version}`, "1");
   }, appVersion);
   await synchronizedPage.route("**/sw.js", (route) => route.abort());
-  await synchronizedPage.goto(`${baseUrl}#settings`, { waitUntil: "networkidle" });
+  await openTestPage(synchronizedPage, `${baseUrl}#settings`, { waitUntil: "networkidle" });
   await synchronizedPage.fill("#landlordName", "UNSAVED CROSS-TAB LANDLORD");
   await synchronizedPage.click('[data-view="tenants"]');
   await synchronizedPage.fill("#tenantMemo", "Keep this unsaved tenant edit during lock sync.");
@@ -1744,7 +2488,7 @@ try {
   await page.click("#lockCurrentCycle");
   await synchronizedPage.waitForFunction(
     ({ rentPeriod, utilityPeriod }) => {
-      const closedPeriods = JSON.parse(localStorage.getItem("rent-ledger:closed-periods:v1") || "[]");
+      const closedPeriods = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:closed-periods:v1") || "[]");
       const text = document.getElementById("closedPeriodList")?.textContent || "";
       return (
         closedPeriods.length >= 2 && text.includes(rentPeriod) && text.includes(utilityPeriod)
@@ -1752,7 +2496,7 @@ try {
     },
     { rentPeriod: expectedRentPeriod, utilityPeriod: expectedUtilityPeriod }
   );
-  const synchronizedLockState = await synchronizedPage.evaluate(() => ({
+  const synchronizedLockState = await evaluateLedger(synchronizedPage, async () => ({
     lockDisabled: document.getElementById("lockCurrentCycle")?.disabled,
     unlockDisabled: document.getElementById("unlockCurrentCycle")?.disabled,
     invoiceNumber: document.getElementById("invoiceNumber")?.value,
@@ -1780,7 +2524,7 @@ try {
   );
   await page.click("#unlockCurrentCycle");
   await synchronizedPage.waitForFunction(() => {
-    const closedPeriods = JSON.parse(localStorage.getItem("rent-ledger:closed-periods:v1") || "[]");
+    const closedPeriods = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:closed-periods:v1") || "[]");
     return (
       closedPeriods.length === 0 &&
       (document.getElementById("closedPeriodList")?.textContent || "").includes("No billing periods are locked") &&
@@ -1794,20 +2538,20 @@ try {
     landlordName: "AUTHORITATIVE REPLACEMENT LANDLORD",
     firstTenantMemo: "Authoritative replacement tenant memo.",
   });
-  const replacementFixture = await page.evaluate((replacement) => {
+  const replacementFixture = await evaluateLedger(page, async (replacement) => {
     const invoiceCount = replacement.invoices?.length || 0;
     const marker = JSON.stringify({ id: "smoke-full-replacement", replacedAt: new Date().toISOString() });
-    localStorage.setItem("rent-ledger:v1", JSON.stringify(replacement));
-    localStorage.setItem("rent-ledger:state-replacement:v1", marker);
+    await window.testLedgerStorage.setItem("rent-ledger:v1", JSON.stringify(replacement));
+    await window.testLedgerStorage.setItem("rent-ledger:state-replacement:v1", marker);
     return { invoiceCount, marker };
   }, authoritativeReplacementState);
   await synchronizedPage.waitForFunction(
     (marker) =>
-      localStorage.getItem("rent-ledger:state-replacement:v1") === marker &&
+      window.testLedgerStorage.getItem("rent-ledger:state-replacement:v1") === marker &&
       (document.getElementById("toast")?.textContent || "").includes("Open forms are preserved"),
     replacementFixture.marker
   );
-  const preservedAfterReplacement = await synchronizedPage.evaluate(() => ({
+  const preservedAfterReplacement = await evaluateLedger(synchronizedPage, async () => ({
     invoiceNumber: document.getElementById("invoiceNumber")?.value,
     invoiceNotes: document.getElementById("invoiceNotes")?.value,
     landlordName: document.getElementById("landlordName")?.value,
@@ -1825,8 +2569,8 @@ try {
   await synchronizedPage.waitForFunction(() =>
     (document.getElementById("toast")?.textContent || "").includes("current saved state was reloaded")
   );
-  const staleSaveBarrierState = await synchronizedPage.evaluate(() => {
-    const stored = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  const staleSaveBarrierState = await evaluateLedger(synchronizedPage, async () => {
+    const stored = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return {
       storedLandlord: stored.landlord?.name,
       storedTenantMemo: stored.tenants?.[0]?.memo,
@@ -1847,8 +2591,8 @@ try {
   );
   await synchronizedPage.close();
 
-  await page.evaluate(
-    ({ rentPeriod, utilityPeriod }) => {
+  await evaluateLedger(page,
+    async ({ rentPeriod, utilityPeriod }) => {
       const resetState = {
         landlord: {
           name: "Test Landlord",
@@ -1891,13 +2635,12 @@ try {
         closedPeriods: [{ label: rentPeriod }, { label: utilityPeriod }],
         auditEvents: [],
       };
-      localStorage.setItem("rent-ledger:closed-periods:v1", JSON.stringify(resetState.closedPeriods));
-      localStorage.setItem("rent-ledger:v1", JSON.stringify(resetState));
+      await window.testLedgerStorage.setItem("rent-ledger:closed-periods:v1", JSON.stringify(resetState.closedPeriods));
+      await window.testLedgerStorage.setItem("rent-ledger:v1", JSON.stringify(resetState));
     },
     { rentPeriod: expectedRentPeriod, utilityPeriod: expectedUtilityPeriod }
   );
-  await page.reload({ waitUntil: "networkidle" });
-  await page.evaluate(() => {
+  await page.addInitScript(() => {
     window.google = {
       accounts: {
         oauth2: {
@@ -1913,13 +2656,14 @@ try {
       },
     };
   });
+  await reloadTestPage(page, { waitUntil: "networkidle" });
   await page.click('[data-view="rent"]');
   const dialogsBeforeLockedCancel = dialogMessages.length;
   nextDialogAction = "dismiss";
   await page.click("#rentBatchList [data-create-rent-invoice]");
   await page.waitForTimeout(200);
-  const lockedCancelState = await page.evaluate(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  const lockedCancelState = await evaluateLedger(page, async () => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return {
       rentInvoices: (state.invoices || []).filter((invoice) => invoice.invoiceType === "rent").length,
       saveState: document.getElementById("saveState")?.textContent?.trim(),
@@ -1940,7 +2684,7 @@ try {
   const dialogsBeforeLockedAccept = dialogMessages.length;
   await page.click("#rentBatchList [data-create-rent-invoice]");
   await page.waitForFunction(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return state.invoices?.filter((invoice) => invoice.invoiceType === "rent").length === 1;
   });
   const lockedAcceptMessages = dialogMessages.slice(dialogsBeforeLockedAccept);
@@ -1967,10 +2711,10 @@ try {
       }),
     ],
   });
-  await page.evaluate((state) => {
-    localStorage.setItem("rent-ledger:v1", JSON.stringify(state));
+  await evaluateLedger(page, async (state) => {
+    await window.testLedgerStorage.setItem("rent-ledger:v1", JSON.stringify(state));
   }, lockedTargetFixture);
-  await page.reload({ waitUntil: "networkidle" });
+  await reloadTestPage(page, { waitUntil: "networkidle" });
   await page.click('[data-view="invoices"]');
   await page.locator('#invoiceHistory [data-load-invoice="locked-target-edit"]').click();
   await page.fill("#billingPeriod", expectedRentPeriod);
@@ -1979,8 +2723,8 @@ try {
   nextDialogAction = "dismiss";
   await page.click("#saveInvoice");
   await page.waitForTimeout(100);
-  const cancelledTargetPeriod = await page.evaluate(() => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+  const cancelledTargetPeriod = await evaluateLedger(page, async () => {
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return state.invoices.find((invoice) => invoice.id === "locked-target-edit")?.billingPeriod;
   });
   assert(
@@ -1996,31 +2740,16 @@ try {
 
   await page.click("#saveInvoice");
   await page.waitForFunction((targetPeriod) => {
-    const state = JSON.parse(localStorage.getItem("rent-ledger:v1") || "{}");
+    const state = JSON.parse(window.testLedgerStorage.getItem("rent-ledger:v1") || "{}");
     return state.invoices.find((invoice) => invoice.id === "locked-target-edit")?.billingPeriod === targetPeriod;
   }, expectedRentPeriod);
+  await page.locator("#toast").filter({ hasText: /^Invoice saved locally\. Drive save skipped\.$/ }).waitFor();
 
   await page.click('[data-view="settings"]');
 
   const testClientId = "123456789012-testclient.apps.googleusercontent.com";
-  await page.evaluate(() => {
-    window.google = {
-      accounts: {
-        oauth2: {
-          initTokenClient() {
-            return {
-              callback: () => {},
-              requestAccessToken() {
-                this.callback({ error: "test_error" });
-              },
-            };
-          },
-        },
-      },
-    };
-  });
-  await page.locator("details.advanced-settings").evaluate((details) => {
-    details.open = true;
+  await page.locator("#googleClientId").evaluate((input) => {
+    input.closest("details").open = true;
   });
   await page.fill("#googleClientId", testClientId);
   await page.check("#driveAutoSync");
@@ -2028,7 +2757,7 @@ try {
   await page.waitForFunction(
     () => document.getElementById("driveStatus")?.textContent?.trim() === "Google Drive connection was cancelled or failed."
   );
-  const storedSettings = await page.evaluate(() => {
+  const storedSettings = await evaluateLedger(page, async () => {
     const settings = JSON.parse(localStorage.getItem("rent-ledger:settings:v1"));
     return {
       googleClientId: settings.googleClientId,

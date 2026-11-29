@@ -10,15 +10,16 @@ Rent Ledger is a local-first invoice app for landlords who need to create rent i
 - Starts on a current-cycle overview that shows what still needs to be billed.
 - Shows an Operations Dashboard with billing health checks, overdue balances, and next actions.
 - Creates all remaining rent invoices for the current cycle from the Rent workflow.
-- Creates all remaining utility invoices for the current cycle from one utility calculation.
+- Creates the remaining utility invoices for a selected property from that property's utility calculation.
 - Creates one security deposit invoice for each active tenant with a saved deposit amount.
 - Supports lease-based occupancy-unit allocation and older equal-split utility invoices.
 - Shows a live invoice preview before printing or saving.
 - Prints invoices to paper or PDF through the browser.
 - Generates invoice PDFs and saves them to Google Drive when Drive is connected.
 - Records full and partial invoice payments from the saved-invoice lists without adding payment fields to the invoice editor.
-- Creates copyable tenant message drafts for open balances.
+- Reviews and sends context-aware invoice, payment-received, and payment-reminder emails through Gmail.
 - Saves invoice history in the current browser.
+- Exports and imports complete JSON backups for offline recovery and origin migration.
 - Keeps a Local Audit Trail of local saves, payments, imports, Drive writes, and period locks.
 - Exports invoice, tenant balance, and audit CSV reports.
 - Locks reviewed billing periods so invoice changes require confirmation.
@@ -42,19 +43,23 @@ Use this when you are done with the local server:
 Stop-Rent-Ledger.cmd
 ```
 
-## Run On A Phone Locally
+## Protect Your Browser Ledger
 
-To use the app from a phone on the same Wi-Fi network:
+Open Rent Ledger at desktop localhost or on a dedicated HTTPS deployment. Close older Rent Ledger tabs before the first
+upgrade. Set a ledger passphrase the first time you open it on each browser and origin. The app encrypts and verifies
+earlier browser records before removing their unencrypted copies. If an earlier tab saved a separate copy or the
+previous ledger cannot be read, use **Settings > JSON Backup > Export earlier stored records** to keep the original
+records. The local recovery picker remains available for earlier snapshots that can be opened.
 
-```text
-Start-Rent-Ledger-Mobile.cmd
-```
+Enter the passphrase when reopening the app. Use **Settings > Lock ledger** when you finish. Keep the passphrase and a
+verified exported JSON backup somewhere safe. Rent Ledger cannot recover a forgotten passphrase.
 
-The launcher starts the app on the local network, opens it on the desktop, prints a phone URL, and copies that URL to the clipboard. It serves a temporary public copy containing only the runtime app files, not the repository folder.
+## Use Rent Ledger On A Phone
 
-If the phone cannot connect, run `Start-Rent-Ledger-Mobile.cmd` as Administrator once so it can add the Private-network firewall rule. Guest Wi-Fi, VPNs, cellular data, and router client isolation can still block phone-to-PC access.
-
-The plain HTTP phone URL is intended for basic same-Wi-Fi use. Some browsers do not expose Web Locks outside HTTPS or desktop `localhost`; in that case Rent Ledger blocks Google Drive state changes, full JSON imports, and local backup restores instead of running those cross-tab-sensitive operations without a lock. Use a dedicated HTTPS deployment for those guarded operations on a phone.
+Use a dedicated HTTPS deployment on phones. The plain HTTP phone URL from `Start-Rent-Ledger-Mobile.cmd` can export
+an earlier ledger from that same browser using **Export earlier ledger JSON**. Import that file using **Settings > JSON Backup**
+after setting up the ledger at the HTTPS address. **Export earlier stored records** also preserves that browser's
+previous recovery snapshots and audit history in a separate download.
 
 ## Invoice Workflow
 
@@ -93,11 +98,20 @@ Utility invoices:
 
 - Use invoice numbers like `UTL-2026-06-0001`.
 - Do not include rent.
-- Show the shared Utility Allocation inputs first.
+- Show the property selector and Utility Allocation inputs first.
 - Add the calculated utility reimbursement as a generated charge line.
-- Use `Create all utilities` to generate utility invoices for every utility-billable tenant who is still missing one for the current utility period.
+- Use `Create all utilities` to bill the selected property's eligible tenants who still need an invoice for the utility period.
 - Show the allocation math on the invoice preview.
 - Let you open an individual utility invoice afterward if you need a one-off adjustment.
+
+In **Tenants > Manage properties**, rename **Default property** or add another property. Save each tenant's **Property**
+in their profile. Existing tenants start in Default property after the update. Keep current tenants active for rent and
+deposit billing.
+
+In **Utilities**, choose a property, enter that property's bills and total allocation units, then review the tenant shares
+before creating invoices. Bill inputs are saved in encrypted browser storage for each property and utility period.
+An issued invoice stores the property name and calculation for its billing period. A tenant moved to a different
+property during the same period still counts as already billed.
 
 ### Security Deposit Invoice
 
@@ -142,8 +156,11 @@ The Overview screen includes an operations section for day-to-day review:
 
 - Billing Health checks active tenants, missing emails, zero rent amounts, utility allocation setup, duplicate tenant/type/period invoices or repeated one-time deposits, paid invoices with remaining balances, overdue open balances, and whether reviewed periods are locked.
 - Next actions routes directly to Rent, Utilities, Security Deposits, Invoices, or the current-cycle lock action.
-- Open Balances lists overdue invoices with quick access to open the invoice, copy a tenant message, or record payment.
-- Communication drafts generate local message text for open invoices. The app prepares the draft, but it does not send email.
+- Open Balances lists overdue invoices with quick access to open the invoice, review a payment reminder, or record payment.
+- Context-aware email review supports a new invoice, a full or partial payment receipt, and a payment reminder. Every send
+  requires an explicit review and **Send** action; **Copy** remains available as a fallback.
+
+Find invoices by tenant, unit, property, or invoice number. Combine the search with the billing period and payment status filters.
 
 ## Closed Periods
 
@@ -158,7 +175,7 @@ Use `Settings` > `Closed Periods` after a billing cycle has been reviewed.
 - A dedicated browser lock record synchronizes period safeguards across other open Rent Ledger tabs. Lock changes refresh only the lock and Overview displays; invoice drafts, tenant forms, and landlord settings in those tabs are left untouched.
 - A full Drive/import/restore replacement publishes a separate browser marker. Other open tabs keep their form text for review, but a later Save is refused and reloads the replacement state instead of rolling it back.
 - Drive state replacements and invoice PDF batches share one cross-tab operation lock. A batch rechecks the replacement marker around every PDF, so an older tab cannot continue an artifact upload after replacement data takes authority.
-- General tenant, invoice, and landlord data is not merged across tabs. Finish data entry in one tab at a time; this lock synchronization is not multi-user conflict resolution.
+- Finish data entry in one tab at a time. When saved records have changed in another tab, a stale tab reloads the current ledger before you retry the edit.
 
 ## CSV Exports
 
@@ -283,26 +300,62 @@ Important:
 - Browser storage is not a permanent accounting archive.
 - Clearing browser data can remove saved tenants and invoices.
 - Google Drive sync is unavailable until a valid OAuth client ID is configured and Drive is connected.
+- Use **Settings > JSON Backup** for a verified offline copy before replacing data or moving to another origin.
+- Choose a dated local recovery snapshot from before the change you want to undo, then select **Restore selected backup**.
+- If local records change while a Drive download is pending, the app keeps them and asks you to review before retrying.
+
+## Google Email Sending
+
+Google Email is optional and available only from the dedicated production HTTPS origin. It uses a separate Google OAuth
+Web client from Drive so email permission is not granted to the old shared GitHub Pages origin or to Cloudflare preview
+deployments.
+
+In `Settings`:
+
+1. Open **Google Email > Advanced email setup** and paste the Web application OAuth client ID authorized for the exact
+   production origin.
+2. Select **Connect Google Email** and choose the Gmail account that should send invoice mail.
+3. Confirm the saved landlord email is that Gmail address or an address already verified in Gmail as a
+   **Send mail as** alias.
+4. Open an invoice email action, choose the context, and review the sender, recipient, subject, body, and attachment.
+5. Select **Send** only after the message is correct, or **Copy** to use the text elsewhere.
+
+The three contexts are:
+
+- **New invoice**: invoice number/type/period, amount, due date, and payment instructions, with the current invoice PDF.
+- **Payment received**: the latest full or partial payment amount/date and any remaining balance, without a PDF.
+- **Payment reminder**: current balance, due or overdue wording, and payment instructions, with the current invoice PDF.
+
+Rent Ledger supplies the complete plain-text body and does not add the normal Gmail signature. The app requests only
+permission to send and identify the connected account; it cannot read the inbox or create Gmail aliases. Access tokens
+remain in page memory and are not included in local state, Drive sync, or backups. A local audit event is written after
+Gmail confirms success. If the audit write fails, the review still shows that Gmail accepted the message.
 
 ## Data And Privacy
 
-This app is local-first. Tenant and invoice data stays in the browser unless you connect Google Drive sync or print/save invoice PDFs.
+This app is local-first. Tenant and invoice data stays in the browser unless you connect Google Drive, send an email
+through Gmail, or print/save/export data.
 
-The operations dashboard, closed periods, CSV exports, and local audit trail also run in the browser and stay in the same local state file.
+The saved ledger, local recovery snapshots, and audit history are encrypted in browser storage. The passphrase stays
+in memory while the app derives its key, and the key stays in memory while the app is open. JSON exports, printed invoices,
+and optional Google Drive uploads contain readable ledger data. Store exported files somewhere private.
 
-The current static version does not include:
+The current static architecture does not include:
 
 - User accounts
 - Cloud database sync
-- Email sending
+- Backend or SMTP credentials
+- Bulk or scheduled email
 - Online payment collection
 - Multi-user access control
 
-A production synced version should add authentication, a database, encrypted transport, access controls, and a retention/backup policy.
+The complete personal-use disclosure, Google data use, retention, and deletion controls are in
+[`privacy.html`](privacy.html). Use is also subject to [`terms.html`](terms.html).
 
 ## Deployment
 
-The app is deployed with GitHub Pages.
+The production target is a dedicated Cloudflare Pages HTTPS origin. GitHub Pages remains available during the
+state-migration window.
 
 More deployment notes are in:
 
@@ -315,13 +368,18 @@ The app is a static site. The core files are:
 ```text
 index.html
 styles.css
+ledger-storage.js
 app.js
 manifest.webmanifest
 sw.js
+privacy.html
+terms.html
+_headers
 assets/
 ```
 
-No build step is required for the current app.
+No build step is required to run the app. Hosting uses
+`.github/scripts/prepare-static-site.mjs` to stage only the approved runtime files in `_site/`.
 
 ## Release Checklist
 
@@ -349,14 +407,11 @@ GitHub CI also installs Playwright and runs `.github/scripts/smoke-test.mjs`, in
 
 ## Refreshing The App
 
-The app uses a service worker for offline support. New deployments use versioned assets and a network-first service worker so browsers pick up updates more reliably.
+The app uses a service worker for offline support. An update waits for open Rent Ledger tabs to close. Save your work,
+close the app's tabs, and reopen it to use the update.
 
-If a phone or desktop still shows an old layout:
-
-1. Close the app tab.
-2. Reopen the live URL.
-3. Wait for one automatic refresh if it happens.
-4. Confirm the splash screen shows the current version.
+The app asks before a workflow change or another invoice replaces an edited draft. Browsers that support leaving-page
+prompts also warn before reloading or closing a tab with an edited invoice.
 
 ## Troubleshooting
 
@@ -369,16 +424,11 @@ Open the `Rent` tab from the top navigation.
 
 If the type is correct but the layout is stale, close and reopen the app.
 
-### My phone cannot open the local URL
+### My phone says encrypted storage needs HTTPS
 
-For access anywhere, host Rent Ledger over HTTPS on a dedicated origin as described in `DEPLOYMENT.md`. Avoid entering production data on a shared `https://<user>.github.io/...` project URL because other pages on that origin can access the same browser `localStorage`.
-
-For local phone access, make sure:
-
-- Phone and computer are on the same Wi-Fi.
-- VPN is off.
-- Guest Wi-Fi is not isolating devices.
-- The Windows Private-network firewall rule exists.
+Use the dedicated HTTPS deployment described in `DEPLOYMENT.md`. On a plain HTTP phone address with an earlier
+ledger, use **Export earlier ledger JSON**, then import it on the HTTPS deployment. Use a dedicated trusted origin
+for tenant data because code on that origin can access an unlocked ledger.
 
 ### My data is missing on another device
 
@@ -388,6 +438,7 @@ With Google Drive sync, connect Drive on the second device and use `Download fro
 
 ## Development Notes
 
-The app is dependency-free and currently does not require Node, npm, or a build tool.
+The app is dependency-free and does not require Node, npm, or a build tool at runtime. Node is used by repository
+validation and the static-hosting staging script.
 
 For local testing, serve the folder over HTTP instead of opening `index.html` directly. The included launch scripts do this automatically.

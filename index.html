@@ -8,13 +8,33 @@
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
     <title>Rent Ledger</title>
-    <link rel="manifest" href="manifest.webmanifest?v=rent-ledger-v40" />
+    <link rel="manifest" href="manifest.webmanifest?v=rent-ledger-v44" />
     <link rel="icon" href="assets/rent-ledger-icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="assets/icon-192.png" />
-    <link rel="stylesheet" href="styles.css?v=rent-ledger-v40" />
+    <link rel="stylesheet" href="styles.css?v=rent-ledger-v44" />
   </head>
   <body>
-    <div id="app" class="app">
+    <main class="ledger-lock" id="ledgerLock" aria-labelledby="ledgerLockHeading">
+      <section class="panel ledger-lock-panel">
+        <form class="stack" id="ledgerUnlockForm" hidden>
+          <h1 id="ledgerLockHeading">Open Rent Ledger</h1>
+          <p id="ledgerLockHelp"></p>
+          <label>
+            Ledger passphrase
+            <input id="ledgerPassphrase" type="password" required autocomplete="current-password" />
+          </label>
+          <label id="ledgerConfirmField" hidden>
+            Confirm passphrase
+            <input id="ledgerConfirmPassphrase" type="password" autocomplete="new-password" />
+          </label>
+          <button class="primary-button" id="ledgerUnlock" type="submit">Unlock ledger</button>
+        </form>
+        <p class="ledger-lock-status" id="ledgerLockStatus" role="status" aria-live="polite">Opening browser storage…</p>
+        <button class="secondary-button ledger-legacy-export" id="ledgerLegacyExport" type="button" hidden>Export earlier ledger JSON</button>
+        <button class="secondary-button ledger-legacy-export" id="ledgerLegacyArchiveExport" type="button" hidden>Export earlier stored records</button>
+      </section>
+    </main>
+    <div id="app" class="app" hidden>
       <section class="splash-screen" id="splashScreen" aria-labelledby="splashTitle">
         <div class="splash-panel">
           <img src="assets/rent-ledger-icon.svg" alt="" class="splash-mark" />
@@ -23,11 +43,11 @@
           <div class="splash-meta" aria-label="Build details">
             <div>
               <span>Version</span>
-              <strong id="splashVersion">rent-ledger-v40</strong>
+              <strong id="splashVersion">rent-ledger-v44</strong>
             </div>
             <div>
               <span>Commit date</span>
-              <strong id="splashCommitDate">July 19, 2026</strong>
+              <strong id="splashCommitDate">November 29, 2026</strong>
             </div>
           </div>
           <button class="primary-button" id="enterApp" type="button">Open dashboard</button>
@@ -66,6 +86,7 @@
                 </div>
                 <span class="status-pill" id="overviewCycleStatus">Open</span>
               </div>
+              <button class="primary-button overview-next-action" id="overviewNextAction" type="button" hidden></button>
               <div class="metric-grid overview-metrics">
                 <div class="metric">
                   <span>Expected rent</span>
@@ -221,11 +242,14 @@
               <div>
                 <p class="eyebrow">Utility cycle</p>
                 <h1 id="utilityBatchHeading">Utility Allocation</h1>
-                <p class="panel-copy" id="utilityBatchCopy">Enter the bills once, then create utility invoices for every billable tenant.</p>
+                <p class="panel-copy" id="utilityBatchCopy">Enter the bills for one property and review each tenant's share.</p>
               </div>
-              <button class="primary-button" id="createAllUtilityInvoices" type="button">Create all utilities</button>
             </div>
             <div class="cycle-form">
+              <label class="utility-property-field">
+                Property
+                <select id="utilityProperty"></select>
+              </label>
               <div class="grid three">
                 <label>
                   Method
@@ -259,6 +283,9 @@
               </div>
             </div>
             <div class="cycle-list" id="utilityAllocationList"></div>
+            <div class="utility-batch-action">
+              <button class="primary-button" id="createAllUtilityInvoices" type="button">Create all utilities</button>
+            </div>
           </section>
 
           <div class="workspace">
@@ -422,7 +449,27 @@
                 <h1 id="invoicesHeading">Invoices</h1>
                 <p class="panel-copy">Review saved invoices, reopen prior invoices, or mark paid invoices.</p>
               </div>
-              <button class="small-button danger" id="clearPaid" type="button">Delete paid non-deposit invoices</button>
+              <button class="small-button danger" id="clearPaid" type="button">Delete all paid non-deposit invoices</button>
+            </div>
+            <div class="invoice-filters">
+              <label>
+                Find an invoice
+                <input id="invoiceSearch" type="search" placeholder="Tenant, unit, property, or invoice number" />
+              </label>
+              <label>
+                Billing period
+                <select id="invoicePeriodFilter"><option value="">All periods</option></select>
+              </label>
+              <label>
+                Status
+                <select id="invoiceStatusFilter">
+                  <option value="">All statuses</option>
+                  <option value="open">Open</option>
+                  <option value="partial">Partially paid</option>
+                  <option value="paid">Paid</option>
+                </select>
+              </label>
+              <p class="filter-count" id="invoiceFilterCount" aria-live="polite"></p>
             </div>
             <div class="invoice-history invoices-page-list" id="invoiceHistory"></div>
           </section>
@@ -438,6 +485,20 @@
                 </div>
                 <button class="small-button" id="addTenant" type="button">Add tenant</button>
               </div>
+              <details class="tenant-section property-tools">
+                <summary>Manage properties</summary>
+                <form id="propertyForm" class="property-form">
+                  <label>
+                    Property to edit
+                    <select id="propertyEditor"></select>
+                  </label>
+                  <label>
+                    Property name
+                    <input id="propertyName" type="text" maxlength="60" autocomplete="off" required />
+                  </label>
+                  <button class="secondary-button" type="submit">Save property</button>
+                </form>
+              </details>
               <div class="tenant-section">
                 <div class="section-heading compact">
                   <h2>Active tenants</h2>
@@ -454,7 +515,7 @@
               </div>
             </section>
 
-            <section class="panel">
+            <section class="panel" id="tenantProfilePanel">
               <div class="panel-header compact">
                 <div>
                   <p class="eyebrow">Details</p>
@@ -475,6 +536,10 @@
                     <input id="tenantUnit" type="text" autocomplete="off" />
                   </label>
                 </div>
+                <label>
+                  Property
+                  <select id="tenantProperty"></select>
+                </label>
                 <label>
                   Mailing address
                   <textarea id="tenantAddress" rows="3"></textarea>
@@ -559,6 +624,7 @@
                 </label>
                 <div class="button-row">
                   <button class="primary-button" type="submit">Save settings</button>
+                  <button class="secondary-button" type="button" id="lockLedger">Lock ledger</button>
                 </div>
               </form>
             </section>
@@ -597,6 +663,37 @@
                   <span>Paid invoices</span>
                   <strong id="metricPaid">0</strong>
                 </div>
+              </div>
+              <div class="backup-tools file-backup-tools" aria-labelledby="fileBackupHeading">
+                <div>
+                  <p class="eyebrow">Offline safety</p>
+                  <h2 id="fileBackupHeading">JSON Backup</h2>
+                  <p class="backup-copy">
+                    Export a complete backup before moving this ledger to another website or replacing browser data.
+                  </p>
+                </div>
+                <div class="backup-status">
+                  <span id="backupCount">0 local backups</span>
+                  <strong id="backupLatest">No backup yet</strong>
+                </div>
+                <div class="button-row">
+                  <button class="secondary-button" id="exportBackupSettings" type="button">Export JSON</button>
+                  <button class="secondary-button" id="importBackupButton" type="button">Import JSON</button>
+                  <button class="secondary-button" id="exportEarlierRecords" type="button" hidden>Export earlier stored records</button>
+                  <input id="importBackup" type="file" accept=".json,application/json" hidden />
+                </div>
+                <div class="stack">
+                  <label>
+                    Local recovery snapshot
+                    <select id="backupSnapshot">
+                      <option value="">Choose a local backup</option>
+                    </select>
+                  </label>
+                  <button class="secondary-button" id="restoreLatestBackup" type="button" disabled>Restore selected backup</button>
+                </div>
+                <p class="field-help">
+                  Import and restore replace this browser's ledger after confirmation. Choose a snapshot from before the change you want to undo.
+                </p>
               </div>
               <div class="backup-tools drive-tools">
                 <div>
@@ -638,6 +735,45 @@
                   </label>
                 </details>
               </div>
+              <div class="backup-tools email-tools" aria-labelledby="googleEmailHeading">
+                <div>
+                  <p class="eyebrow">Email delivery</p>
+                  <h2 id="googleEmailHeading">Google Email</h2>
+                  <p class="backup-copy">
+                    Review and send invoice messages through Gmail. Email authorization is separate from Drive.
+                  </p>
+                </div>
+                <div class="backup-status">
+                  <span>Connection</span>
+                  <strong id="emailStatus" aria-live="polite">Not connected</strong>
+                </div>
+                <div class="button-row">
+                  <button class="secondary-button" id="connectEmail" type="button">Connect Google Email</button>
+                </div>
+                <p class="field-help">
+                  Rent Ledger requests permission to send only after you connect. It cannot read your inbox.
+                </p>
+                <details class="advanced-settings">
+                  <summary>Advanced email setup</summary>
+                  <label>
+                    Google OAuth client ID
+                    <input
+                      id="emailGoogleClientId"
+                      type="text"
+                      autocomplete="off"
+                      placeholder="1234567890-abc.apps.googleusercontent.com"
+                      aria-describedby="emailClientIdHelp"
+                    />
+                  </label>
+                  <p class="field-help" id="emailClientIdHelp">
+                    Use a Web application client authorized only for the dedicated production origin. Do not paste a
+                    client secret.
+                  </p>
+                </details>
+                <p class="field-help">
+                  See the <a href="privacy.html">Rent Ledger privacy notice</a> for local storage and Google data use.
+                </p>
+              </div>
               <div class="backup-tools report-tools">
                 <div>
                   <p class="eyebrow">Exports</p>
@@ -673,7 +809,74 @@
         </section>
       </main>
 
+      <footer class="site-footer" aria-label="Application policies">
+        <a href="privacy.html">Privacy</a>
+        <a href="terms.html">Terms</a>
+      </footer>
+
       <div class="toast" id="toast" role="status" aria-live="polite"></div>
+      <div class="modal-backdrop" id="emailDialog" hidden>
+        <section
+          class="modal-panel email-modal-panel"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="emailDialogTitle"
+          aria-describedby="emailDialogCopy"
+        >
+          <div>
+            <p class="eyebrow">Email delivery</p>
+            <h2 id="emailDialogTitle">Review email</h2>
+            <p class="panel-copy" id="emailDialogCopy">
+              Confirm the recipient and wording before sending through your connected Google account.
+            </p>
+          </div>
+          <div class="email-review-form">
+            <label>
+              Email context
+              <select id="emailPurpose">
+                <option value="new_invoice">New invoice</option>
+                <option value="payment_received">Payment received</option>
+                <option value="payment_reminder">Payment reminder</option>
+              </select>
+            </label>
+            <div class="email-identity-grid">
+              <label>
+                From address
+                <input id="emailFrom" type="email" autocomplete="off" readonly />
+              </label>
+              <label>
+                Connected Google account
+                <input id="emailAccount" type="email" autocomplete="off" readonly />
+              </label>
+            </div>
+            <label>
+              To
+              <input id="emailTo" type="email" autocomplete="off" readonly />
+            </label>
+            <label>
+              Subject
+              <input id="emailSubject" type="text" autocomplete="off" maxlength="180" />
+            </label>
+            <label>
+              Message
+              <textarea id="emailBody" rows="12"></textarea>
+            </label>
+            <div class="email-attachment-row" id="emailAttachmentRow" hidden>
+              <span>Attachment</span>
+              <strong id="emailAttachmentName">Invoice PDF</strong>
+            </div>
+            <p class="email-dialog-status" id="emailDialogStatus" role="status" aria-live="polite"></p>
+          </div>
+          <div class="button-row email-dialog-actions">
+            <button class="secondary-button" id="emailCopy" type="button">Copy</button>
+            <button class="secondary-button" id="emailCancel" type="button">Cancel</button>
+            <button class="primary-button" id="emailSend" type="button">Send</button>
+          </div>
+          <p class="field-help">
+            Rent Ledger sends the message shown above and does not add your standard Gmail signature.
+          </p>
+        </section>
+      </div>
       <div class="modal-backdrop" id="paymentDialog" hidden>
         <section class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="paymentDialogHeading">
           <div>
@@ -697,6 +900,7 @@
       </div>
     </div>
 
-    <script src="app.js?v=rent-ledger-v40" defer></script>
+    <script src="ledger-storage.js?v=rent-ledger-v44" defer></script>
+    <script src="app.js?v=rent-ledger-v44" defer></script>
   </body>
 </html>
