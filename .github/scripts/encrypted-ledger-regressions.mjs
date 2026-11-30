@@ -85,6 +85,15 @@ async function testMigrationAndUnlock({ browser, baseUrl, appVersion }) {
 
   const { context, page } = await setUpLegacyBrowser(browser, baseUrl, appVersion, legacy);
   try {
+    const lockStatus = page.locator("#ledgerUnlockForm #ledgerLockStatus");
+    await enterPassphrase(page, "too short");
+    assert.match(await lockStatus.textContent(), /at least 12 characters/);
+    assert(await page.locator("#ledgerPassphrase").evaluate((input) => input === document.activeElement));
+    await enterPassphrase(page, testPassphrase);
+    assert.match(await lockStatus.textContent(), /Confirm passphrase/);
+    assert(await page.locator("#ledgerConfirmPassphrase").evaluate((input) => input === document.activeElement));
+    assert.equal(await page.evaluate(inspectStoredRecord), null);
+
     await enterPassphrase(page, testPassphrase, "unmatched fixture");
     await page.waitForFunction(() => document.getElementById("ledgerLockStatus").textContent.includes("same passphrase"));
     assert.equal(await page.locator("#app").isVisible(), false);
@@ -129,6 +138,9 @@ async function testMigrationAndUnlock({ browser, baseUrl, appVersion }) {
     await page.locator("#lockLedger").click();
     await page.locator("#ledgerPassphrase").waitFor({ state: "visible" });
     assert.equal(await page.locator("#app").isVisible(), false);
+    await enterPassphrase(page, "");
+    assert.match(await lockStatus.textContent(), /Enter the passphrase you chose/);
+    assert.equal((await page.evaluate(inspectStoredRecord)).revision, afterEdit.revision);
     await enterPassphrase(page, "incorrect fixture passphrase");
     await page.waitForFunction(() => document.getElementById("ledgerLockStatus").textContent.includes("Unable to unlock"));
     assert.equal(await page.locator("#app").isVisible(), false);

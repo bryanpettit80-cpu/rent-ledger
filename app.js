@@ -13,8 +13,8 @@
   const INVALID_BACKUP_MESSAGE = "Choose a complete Rent Ledger JSON backup. Your ledger was kept.";
   const MAX_LOCAL_BACKUPS = 25;
   const MAX_AUDIT_EVENTS = 250;
-  const APP_VERSION = "rent-ledger-v44";
-  const APP_COMMIT_DATE = "November 29, 2026";
+  const APP_VERSION = "rent-ledger-v45";
+  const APP_COMMIT_DATE = "November 30, 2026";
   const APP_SETTINGS_KEY = "rent-ledger:settings:v1";
   const SPLASH_SEEN_KEY = `rent-ledger:splash-seen:${APP_VERSION}`;
   const DEFAULT_GOOGLE_CLIENT_ID =
@@ -140,29 +140,45 @@
 
       vault = await RentLedgerVault.open();
       let creating = !(await vault.exists());
+      unlock.before(status);
       function showForm() {
         form.hidden = false;
         confirmField.hidden = !creating;
         confirmPassword.required = creating;
         password.autocomplete = creating ? "new-password" : "current-password";
+        password.enterKeyHint = creating ? "next" : "go";
         unlock.textContent = creating ? "Protect and open ledger" : "Unlock ledger";
         help.textContent = creating
-          ? "Choose a passphrase of at least 12 characters. Keep it somewhere safe so you can open this browser’s ledger again."
+          ? "Choose a passphrase of at least 12 characters. Enter it in both fields and keep it somewhere safe."
           : "Enter the passphrase for the ledger saved in this browser.";
       }
       showForm();
       status.textContent = creating && !legacyArchiveExport.hidden
         ? "Close any older Rent Ledger tabs. Existing records will migrate when you set the passphrase."
         : "";
-      form.addEventListener("submit", async (event) => {
+      const submitPassphrase = async (event) => {
         event.preventDefault();
         if (unlock.disabled) return;
         const passphrase = password.value;
-        if (creating && (passphrase.trim().length < 12 || passphrase !== confirmPassword.value)) {
-          status.textContent = "Use at least 12 characters and enter the same passphrase twice.";
+        if (!passphrase || (creating && passphrase.trim().length < 12)) {
+          status.textContent = creating
+            ? "Enter at least 12 characters in Ledger passphrase."
+            : "Enter the passphrase you chose for this ledger.";
+          password.focus();
           return;
         }
+
+        if (creating && passphrase !== confirmPassword.value) {
+          status.textContent = confirmPassword.value
+            ? "Enter the same passphrase in both fields."
+            : "Enter your passphrase again in Confirm passphrase.";
+          confirmPassword.focus();
+          return;
+        }
+
+        const actionLabel = unlock.textContent;
         unlock.disabled = true;
+        unlock.textContent = creating ? "Protecting…" : "Unlocking…";
         status.textContent = creating ? "Protecting browser records…" : "Unlocking ledger…";
         try {
           const legacy = readLegacyLedger();
@@ -207,13 +223,16 @@
             showForm();
             status.textContent = "A ledger was protected in another tab. Unlock it here.";
           } else {
+            unlock.textContent = actionLabel;
             status.textContent = creating
               ? "The ledger could not be protected. Earlier browser records were kept."
               : "Unable to unlock the ledger. Check the passphrase and try again.";
           }
           unlock.disabled = false;
         }
-      });
+      };
+      unlock.addEventListener("click", submitPassphrase);
+      form.addEventListener("submit", submitPassphrase);
       password.focus();
     } catch (error) {
       status.textContent = "Rent Ledger could not open browser storage. Earlier records are still available for export if present.";

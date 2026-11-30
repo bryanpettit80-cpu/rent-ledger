@@ -1,13 +1,13 @@
-const CACHE_NAME = "rent-ledger-v44";
+const CACHE_NAME = "rent-ledger-v45";
 const APP_ASSETS = [
   "./",
   "./index.html",
   "./privacy.html",
   "./terms.html",
-  "./styles.css?v=rent-ledger-v44",
-  "./ledger-storage.js?v=rent-ledger-v44",
-  "./app.js?v=rent-ledger-v44",
-  "./manifest.webmanifest?v=rent-ledger-v44",
+  "./styles.css?v=rent-ledger-v45",
+  "./ledger-storage.js?v=rent-ledger-v45",
+  "./app.js?v=rent-ledger-v45",
+  "./manifest.webmanifest?v=rent-ledger-v45",
   "./assets/rent-ledger-icon.svg",
   "./assets/icon-192.png",
   "./assets/icon-512.png",

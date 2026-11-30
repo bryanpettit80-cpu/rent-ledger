@@ -8,15 +8,15 @@
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
     <title>Rent Ledger</title>
-    <link rel="manifest" href="manifest.webmanifest?v=rent-ledger-v44" />
+    <link rel="manifest" href="manifest.webmanifest?v=rent-ledger-v45" />
     <link rel="icon" href="assets/rent-ledger-icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="assets/icon-192.png" />
-    <link rel="stylesheet" href="styles.css?v=rent-ledger-v44" />
+    <link rel="stylesheet" href="styles.css?v=rent-ledger-v45" />
   </head>
   <body>
     <main class="ledger-lock" id="ledgerLock" aria-labelledby="ledgerLockHeading">
       <section class="panel ledger-lock-panel">
-        <form class="stack" id="ledgerUnlockForm" hidden>
+        <form class="stack" id="ledgerUnlockForm" novalidate hidden>
           <h1 id="ledgerLockHeading">Open Rent Ledger</h1>
           <p id="ledgerLockHelp"></p>
           <label>
@@ -25,7 +25,7 @@
           </label>
           <label id="ledgerConfirmField" hidden>
             Confirm passphrase
-            <input id="ledgerConfirmPassphrase" type="password" autocomplete="new-password" />
+            <input id="ledgerConfirmPassphrase" type="password" autocomplete="new-password" enterkeyhint="go" />
           </label>
           <button class="primary-button" id="ledgerUnlock" type="submit">Unlock ledger</button>
         </form>
@@ -43,11 +43,11 @@
           <div class="splash-meta" aria-label="Build details">
             <div>
               <span>Version</span>
-              <strong id="splashVersion">rent-ledger-v44</strong>
+              <strong id="splashVersion">rent-ledger-v45</strong>
             </div>
             <div>
               <span>Commit date</span>
-              <strong id="splashCommitDate">November 29, 2026</strong>
+              <strong id="splashCommitDate">November 30, 2026</strong>
             </div>
           </div>
           <button class="primary-button" id="enterApp" type="button">Open dashboard</button>
@@ -900,7 +900,7 @@
       </div>
     </div>
 
-    <script src="ledger-storage.js?v=rent-ledger-v44" defer></script>
-    <script src="app.js?v=rent-ledger-v44" defer></script>
+    <script src="ledger-storage.js?v=rent-ledger-v45" defer></script>
+    <script src="app.js?v=rent-ledger-v45" defer></script>
   </body>
 </html>

@@ -1317,8 +1317,11 @@ button:focus-visible {
 }
 
 .ledger-lock-status {
-  padding: 0 22px 16px;
   color: var(--muted);
+}
+
+.ledger-lock-panel > .ledger-lock-status {
+  padding: 0 22px 16px;
 }
 
 .ledger-legacy-export {
